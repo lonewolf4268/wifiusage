@@ -106,7 +106,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
     final palette = AppPalette.of(context);
     final interfaces = <String>{
       ...widget.availableInterfaces,
-      if (_interfaceName != null) _interfaceName!,
+      ?_interfaceName,
     }.toList();
 
     return AlertDialog(
@@ -117,7 +117,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
       ),
       title: const Text('Settings'),
       content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420),
+        constraints: const BoxConstraints(maxWidth: 520),
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -208,7 +208,13 @@ class _SettingsDialogState extends State<SettingsDialog> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text('Warn at cap threshold', style: theme.textTheme.bodyMedium),
+                  Flexible(
+                    child: Text(
+                      'Warn at cap threshold',
+                      style: theme.textTheme.bodyMedium,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
                   Text(
                     '$_warnPercent%',
                     style: theme.textTheme.labelLarge?.copyWith(

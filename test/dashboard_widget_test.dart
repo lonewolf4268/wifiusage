@@ -4,11 +4,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:wifi_usage/models/network_info.dart';
 import 'package:wifi_usage/models/vnstat_models.dart';
-import 'package:wifi_usage/services/dependency_service.dart';
-import 'package:wifi_usage/services/network_service.dart';
+import 'package:wifi_usage/models/wifi_link_info.dart';
 import 'package:wifi_usage/screens/dashboard_screen.dart';
+import 'package:wifi_usage/services/dependency_service.dart';
+import 'package:wifi_usage/services/export_service.dart';
+import 'package:wifi_usage/services/network_service.dart';
+import 'package:wifi_usage/services/notification_service.dart';
 import 'package:wifi_usage/services/settings_service.dart';
+import 'package:wifi_usage/services/speed_history_service.dart';
 import 'package:wifi_usage/services/vnstat_service.dart';
+import 'package:wifi_usage/services/wifi_info_service.dart';
 import 'package:wifi_usage/utils/formatters.dart';
 
 class _FakeService extends VnstatService {
@@ -36,7 +41,7 @@ class _FakeDependencyService extends DependencyService {
       DependencyStatus(installed: installed);
 
   @override
-  Stream<String> install() async* {
+  Stream<String> install({String? interface}) async* {
     installCalls++;
     yield 'Detected Linux distribution: fedora';
     yield 'Downloading...';
@@ -66,6 +71,7 @@ class _FakeNetworkService extends NetworkService {
 
   @override
   Future<SpeedTestResult> runSpeedTest({
+    void Function(void Function() cancel)? onRegisterCancel,
     void Function(String status)? onStatus,
   }) async {
     onStatus?.call('Testing download…');
@@ -75,6 +81,83 @@ class _FakeNetworkService extends NetworkService {
       latencyMs: 12,
       measuredAt: DateTime.now(),
     );
+  }
+}
+
+class _FakeWifiInfoService extends WifiInfoService {
+  @override
+  Future<WifiLinkInfo?> read(String interfaceName) async => WifiLinkInfo(
+        interfaceName: interfaceName,
+        ssid: 'INCREDIBLE',
+        signalDbm: -48,
+        signalPercent: 88,
+        frequencyMhz: 5180,
+        linkRateMbps: 866.7,
+        connected: true,
+      );
+}
+
+class _FakeNotificationService extends NotificationService {
+  int calls = 0;
+
+  @override
+  Future<bool> notify({
+    required String title,
+    required String body,
+    bool critical = false,
+  }) async {
+    calls++;
+    return true;
+  }
+}
+
+class _FakeSpeedHistoryService extends SpeedHistoryService {
+  List<SpeedTestResult> items;
+
+  _FakeSpeedHistoryService([List<SpeedTestResult>? seed])
+      : items = seed ?? [];
+
+  @override
+  Future<List<SpeedTestResult>> load() async => items;
+
+  @override
+  Future<List<SpeedTestResult>> append(SpeedTestResult result) async => [
+        ...items,
+        result,
+      ];
+
+  @override
+  Future<void> clear() async {}
+}
+
+class _FakeExportService extends ExportService {
+  int csvCalls = 0;
+  int jsonCalls = 0;
+
+  @override
+  Future<File> exportCsv(VnstatData data) async {
+    csvCalls++;
+    final file =
+        File('${Directory.systemTemp.createTempSync('export_csv').path}/out.csv');
+    await file.writeAsString('month,rx,tx\n');
+    return file;
+  }
+
+  @override
+  Future<File> exportJson(VnstatData data) async {
+    jsonCalls++;
+    final file =
+        File('${Directory.systemTemp.createTempSync('export_json').path}/out.json');
+    await file.writeAsString('{"interfaces":[]}');
+    return file;
+  }
+}
+
+/// Pumps fixed slices instead of pumpAndSettle: the live telemetry strip and
+/// oscilloscope animate continuously, so "settle" never settles.
+Future<void> settle(WidgetTester tester, [int rounds = 14]) async {
+  for (var i = 0; i < rounds; i++) {
+    await tester.pump(const Duration(milliseconds: 80));
   }
 }
 
@@ -119,8 +202,13 @@ void main() {
     WidgetTester tester, {
     DependencyService? dependencyService,
     NetworkService? networkService,
+    WifiInfoService? wifiInfoService,
+    NotificationService? notificationService,
+    SpeedHistoryService? speedHistoryService,
+    ExportService? exportService,
+    AppSettings? initialSettings,
   }) async {
-    tester.view.physicalSize = const Size(1400, 1000);
+    tester.view.physicalSize = const Size(1500, 1200);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -128,35 +216,87 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: DashboardScreen(
-          initialSettings: const AppSettings(
-            monthlyCapBytes: 1073741824,
-          ),
+          initialSettings:
+              initialSettings ?? const AppSettings(monthlyCapBytes: 1073741824),
           settingsService: SettingsService(filePath: settingsPath),
           service: _FakeService(_sampleData()),
           dependencyService:
               dependencyService ?? _FakeDependencyService(true),
           networkService: networkService ?? _FakeNetworkService(),
+          wifiInfoService: wifiInfoService ?? _FakeWifiInfoService(),
+          notificationService:
+              notificationService ?? _FakeNotificationService(),
+          speedHistoryService:
+              speedHistoryService ?? _FakeSpeedHistoryService(),
+          exportService: exportService ?? _FakeExportService(),
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await settle(tester);
   }
+
+  testWidgets('renders the redesigned overview and opens settings',
+      (tester) async {
+    await pumpDashboard(tester);
+
+    expect(find.text('WiFi Usage'), findsOneWidget);
+    expect(find.text('TODAY'), findsOneWidget);
+    expect(find.text('LIVE THROUGHPUT'), findsOneWidget);
+    expect(find.text('DAILY AVERAGE'), findsOneWidget);
+    expect(find.text('Traffic Telemetry'), findsOneWidget);
+    expect(find.text('Monthly Cap'), findsOneWidget);
+    expect(find.text('Network & Speed'), findsOneWidget);
+    expect(find.text('Monthly History'), findsOneWidget);
+    expect(find.text('Activity & Export'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.tune_rounded));
+    await settle(tester);
+
+    expect(find.text('Settings'), findsOneWidget);
+    expect(find.text('Desktop alerts for data cap'), findsOneWidget);
+    expect(find.text('Start minimized to tray'), findsOneWidget);
+
+    await tester.tap(find.text('Cancel'));
+    await settle(tester);
+  });
 
   testWidgets('shows IP/location and runs a speed test', (tester) async {
     await pumpDashboard(tester);
 
-    expect(find.text('Local IP'), findsOneWidget);
-    expect(find.text('Public IP'), findsOneWidget);
     expect(find.textContaining('Accra'), findsOneWidget);
+    expect(find.text('PUBLIC IP'), findsOneWidget);
     expect(find.text('Run speed test'), findsOneWidget);
 
     await tester.tap(find.text('Run speed test'));
-    await tester.pumpAndSettle();
+    await settle(tester);
 
     expect(find.text('85.2 Mbps'), findsOneWidget);
     expect(find.text('22.4 Mbps'), findsOneWidget);
     expect(find.text('12 ms'), findsOneWidget);
     expect(find.text('Test again'), findsOneWidget);
+  });
+
+  testWidgets('switches between telemetry ranges', (tester) async {
+    await pumpDashboard(tester);
+
+    for (final label in ['5m', '24h', 'Daily', 'Monthly', 'Yearly', 'Top']) {
+      expect(find.text(label), findsOneWidget);
+    }
+
+    final now = DateTime.now();
+
+    await tester.tap(find.text('24h'));
+    await settle(tester);
+
+    final first = (now.hour - 2) % 24;
+    expect(find.text('${first.toString().padLeft(2, '0')}:00'), findsWidgets);
+
+    await tester.tap(find.text('Monthly'));
+    await settle(tester);
+    expect(
+      find.text(formatShortMonth(DateTime(now.year, now.month))),
+      findsWidgets,
+    );
   });
 
   testWidgets('offers one-click install when vnStat is missing',
@@ -165,14 +305,14 @@ void main() {
     await pumpDashboard(tester, dependencyService: deps);
 
     expect(find.text('vnStat is required'), findsOneWidget);
-    expect(find.text('Install dependencies'), findsOneWidget);
+    expect(find.text('Install vnStat'), findsOneWidget);
 
-    await tester.tap(find.text('Install dependencies'));
-    await tester.pumpAndSettle();
+    await tester.tap(find.text('Install vnStat'));
+    await settle(tester);
 
     expect(deps.installCalls, 1);
     expect(deps.installed, isTrue);
-    expect(find.text('Today'), findsOneWidget);
+    expect(find.text('TODAY'), findsOneWidget);
   });
 
   testWidgets('shows an error when the dependency install fails',
@@ -180,52 +320,10 @@ void main() {
     final deps = _FakeDependencyService(false, fail: true);
     await pumpDashboard(tester, dependencyService: deps);
 
-    await tester.tap(find.text('Install dependencies'));
-    await tester.pumpAndSettle();
+    await tester.tap(find.text('Install vnStat'));
+    await settle(tester);
 
     expect(find.textContaining('dnf download failed'), findsOneWidget);
     expect(find.text('Check again'), findsOneWidget);
-  });
-
-  testWidgets('renders stat cards, cap progress and settings',
-      (tester) async {
-    await pumpDashboard(tester);
-
-    expect(find.text('Today'), findsOneWidget);
-    expect(find.text('THIS MONTH'), findsOneWidget);
-    expect(find.text('Live now'), findsOneWidget);
-    expect(find.text('Monthly data cap'), findsOneWidget);
-    expect(find.textContaining('of 1.0 GiB'), findsOneWidget);
-
-    await tester.tap(find.byIcon(Icons.settings_outlined));
-    await tester.pumpAndSettle();
-    expect(find.text('Settings'), findsOneWidget);
-    expect(find.text('Theme'), findsOneWidget);
-    expect(find.text('Start minimized to tray'), findsOneWidget);
-
-    // Close the dialog so the screen timers can be disposed cleanly.
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
-  });
-
-  testWidgets('switches between daily and hourly views', (tester) async {
-    await pumpDashboard(tester);
-
-    for (final label in ['5 min', 'Last 24h', 'Daily', 'Monthly', 'Yearly', 'Top days']) {
-      expect(find.text(label), findsOneWidget);
-    }
-
-    final now = DateTime.now();
-
-    await tester.tap(find.text('Last 24h'));
-    await tester.pumpAndSettle();
-
-    // Hourly axis labels come from the injected data.
-    final first = (now.hour - 2) % 24;
-    expect(find.text('${first.toString().padLeft(2, '0')}:00'), findsWidgets);
-
-    await tester.tap(find.text('Monthly'));
-    await tester.pumpAndSettle();
-    expect(find.text(formatShortMonth(DateTime(now.year, now.month))), findsWidgets);
   });
 }
