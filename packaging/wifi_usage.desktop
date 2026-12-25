@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=WiFi Usage
+GenericName=Network Usage Monitor
+Comment=Show local WiFi data usage tracked by vnStat
+Exec=wifi_usage
+Icon=wifi_usage
+Categories=Network;Utility;
+Keywords=wifi;network;traffic;usage;
+StartupWMClass=com.lonewolf.wifi_usage
+Terminal=false
