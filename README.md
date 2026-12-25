@@ -50,6 +50,27 @@ flutter build linux --release
 ./build/linux/x64/release/bundle/wifi_usage
 ```
 
+A FUSE-free native install (used by the launcher on this machine) lives at
+`~/.local/opt/wifi_usage`; the desktop entry points there. For compatibility
+with launchers cached before that change, `~/Apps/wifi_usage.AppImage` is a
+small shim that starts the same native binary. The untouched portable image
+is `~/Apps/wifi_usage-portable.AppImage`.
+
+## Run the AppImage
+
+Type-2 AppImages need `libfuse.so.2`. Fedora 45 only ships libfuse3 by
+default, so either install it:
+
+```bash
+sudo dnf install fuse-libs
+```
+
+or run without FUSE:
+
+```bash
+./wifi_usage-*.AppImage --appimage-extract-and-run
+```
+
 ## Build the AppImage
 
 Tools live in `~/tools/`:
