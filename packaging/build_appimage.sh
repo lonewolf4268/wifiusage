@@ -44,7 +44,11 @@ cp "$BUNDLE_DIR/wifi_usage" "$APP_DIR/usr/bin/"
 cp -R "$BUNDLE_DIR/data" "$APP_DIR/usr/bin/"
 # Kept adjacent while linuxdeploy scans dependencies, moved to usr/lib later.
 cp -R "$BUNDLE_DIR/lib" "$APP_DIR/usr/bin/"
-cp "$PROJECT_DIR/assets/icon.png" \
+# Window icon loaded by the runner (next to the executable).
+mkdir -p "$APP_DIR/usr/bin/resources"
+cp "$PROJECT_DIR/linux/runner/resources/app_icon.png" \
+   "$APP_DIR/usr/bin/resources/app_icon.png"
+cp "$PROJECT_DIR/assets/app_icon_256.png" \
    "$APP_DIR/usr/share/icons/hicolor/256x256/apps/wifi_usage.png"
 cp "$PROJECT_DIR/packaging/wifi_usage.desktop" \
    "$APP_DIR/usr/share/applications/wifi_usage.desktop"

@@ -24,7 +24,7 @@ class TrayService {
         category: StatusNotifierItemCategory.hardware,
         title: 'WiFi Usage',
         status: StatusNotifierItemStatus.active,
-        iconName: 'network-wireless-symbolic',
+        iconName: 'wifi_usage',
         menu: _buildMenu(),
         onActivate: (_, _) => onShow(),
         onSecondaryActivate: (_, _) => onShow(),
@@ -59,7 +59,7 @@ class TrayService {
     final client = _client;
     if (client == null) return;
     client.toolTip = StatusNotifierToolTip(
-      iconName: 'network-wireless-symbolic',
+      iconName: 'wifi_usage',
       iconPixmap: const [],
       title: 'WiFi Usage',
       body: '↓ ${formatRate(downBps)}   ↑ ${formatRate(upBps)}',

@@ -2,6 +2,11 @@
 
 #include <flutter_linux/flutter_linux.h>
 
+#include <limits.h>
+#include <unistd.h>
+
+#include <string>
+
 #include "flutter/generated_plugin_registrant.h"
 
 struct _MyApplication {
@@ -10,6 +15,63 @@ struct _MyApplication {
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+namespace {
+
+std::string executable_directory() {
+  char path[PATH_MAX];
+  ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
+  if (length <= 0) return std::string();
+  path[length] = '\0';
+  const std::string full(path);
+  const auto slash = full.find_last_of('/');
+  return slash == std::string::npos ? std::string(".") : full.substr(0, slash);
+}
+
+void apply_window_icon(GtkWindow* window) {
+  // Fall back to the icon name registered by the desktop integration, which
+  // lets icon themes recolour the glyph. Prefer a bundled pixmap when found.
+  gtk_window_set_icon_name(window, "wifi_usage");
+
+  static const char* const kRelativeCandidates[] = {
+      "/resources/app_icon.png",
+      "/../share/icons/hicolor/256x256/apps/wifi_usage.png",
+      "/../share/wifi_usage/app_icon.png",
+  };
+  const std::string dir = executable_directory();
+  if (!dir.empty()) {
+    for (const char* relative : kRelativeCandidates) {
+      const std::string path = dir + relative;
+      if (access(path.c_str(), R_OK) == 0) {
+        gtk_window_set_icon_from_file(window, path.c_str(), nullptr);
+        return;
+      }
+    }
+  }
+
+  static const char* const kAbsoluteCandidates[] = {
+      "/usr/share/icons/hicolor/256x256/apps/wifi_usage.png",
+      "/usr/local/share/icons/hicolor/256x256/apps/wifi_usage.png",
+  };
+  for (const char* path : kAbsoluteCandidates) {
+    if (access(path, R_OK) == 0) {
+      gtk_window_set_icon_from_file(window, path, nullptr);
+      return;
+    }
+  }
+
+  const char* home = getenv("HOME");
+  if (home != nullptr) {
+    const std::string user_icon =
+        std::string(home) +
+        "/.local/share/icons/hicolor/256x256/apps/wifi_usage.png";
+    if (access(user_icon.c_str(), R_OK) == 0) {
+      gtk_window_set_icon_from_file(window, user_icon.c_str(), nullptr);
+    }
+  }
+}
+
+}  // namespace
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -34,6 +96,7 @@ static void my_application_activate(GApplication* application) {
   // gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
 
   gtk_window_set_title(window, "wifi_usage");
+  apply_window_icon(window);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(
