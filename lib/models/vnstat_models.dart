@@ -1,4 +1,4 @@
-/// A single traffic sample: five minutes, one hour, one day or one month,
+/// A single traffic sample: five minutes, one hour, one day, month, or year,
 /// depending on which vnStat query produced it.
 class TrafficEntry {
   const TrafficEntry({
@@ -25,13 +25,13 @@ class TrafficEntry {
         (json['date'] as Map?)?.cast<String, dynamic>() ?? const {};
     final timeJson =
         (json['time'] as Map?)?.cast<String, dynamic>() ?? const {};
-    // Year-only samples omit the month/day fields.
     final month = _toInt(dateJson['month']);
+    final day = _toInt(dateJson['day']);
     return TrafficEntry(
       date: DateTime(
         _toInt(dateJson['year']),
         month <= 0 ? 1 : month,
-        _toInt(dateJson['day'] ?? 1),
+        day <= 0 ? 1 : day,
         _toInt(timeJson['hour']),
         _toInt(timeJson['minute']),
       ),
@@ -46,6 +46,7 @@ class VnstatData {
   const VnstatData({
     required this.interfaceName,
     required this.updated,
+    this.created,
     this.totalRx = 0,
     this.totalTx = 0,
     this.fiveMinutes = const [],
@@ -58,6 +59,7 @@ class VnstatData {
 
   final String interfaceName;
   final DateTime updated;
+  final DateTime? created;
 
   /// Cumulative counters since tracking began.
   final int totalRx;
@@ -76,6 +78,15 @@ class VnstatData {
   final List<TrafficEntry> topDays;
 
   final List<TrafficEntry> years;
+
+  /// Best available start date for local tracking history.
+  DateTime get firstTrackedDate {
+    if (created != null) return created!;
+    if (days.isNotEmpty) return days.first.date;
+    if (months.isNotEmpty) return months.first.date;
+    if (years.isNotEmpty) return years.first.date;
+    return updated;
+  }
 
   /// Last [count] five-minute samples.
   List<TrafficEntry> lastFiveMinutes(int count) {
@@ -123,8 +134,9 @@ class VnstatParser {
     final total = (traffic['total'] as Map?)?.cast<String, dynamic>() ?? {};
 
     return VnstatData(
-      interfaceName: '${iface['name'] ?? 'wlp1s0'}',
-      updated: _parseUpdated(iface['updated']),
+      interfaceName: '${iface['name'] ?? ''}'.trim(),
+      updated: _parseDateTime(iface['updated']) ?? DateTime.now(),
+      created: _parseDateTime(iface['created']),
       totalRx: _toInt(total['rx']),
       totalTx: _toInt(total['tx']),
       fiveMinutes: _entries(traffic['fiveminute']),
@@ -138,14 +150,21 @@ class VnstatParser {
 
   /// Combines partial parses, e.g. `--json m`, `--json d` and `--json h`.
   static VnstatData merge(VnstatData a, VnstatData b) {
+    DateTime? earliestCreated = a.created;
+    if (b.created != null &&
+        (earliestCreated == null || b.created!.isBefore(earliestCreated))) {
+      earliestCreated = b.created;
+    }
+
     return VnstatData(
       interfaceName:
-          a.interfaceName.isNotEmpty ? a.interfaceName : b.interfaceName,
+      a.interfaceName.isNotEmpty ? a.interfaceName : b.interfaceName,
       updated: a.updated.isAfter(b.updated) ? a.updated : b.updated,
+      created: earliestCreated,
       totalRx: a.totalRx >= b.totalRx ? a.totalRx : b.totalRx,
       totalTx: a.totalTx >= b.totalTx ? a.totalTx : b.totalTx,
       fiveMinutes:
-          a.fiveMinutes.isNotEmpty ? a.fiveMinutes : b.fiveMinutes,
+      a.fiveMinutes.isNotEmpty ? a.fiveMinutes : b.fiveMinutes,
       hours: a.hours.isNotEmpty ? a.hours : b.hours,
       months: a.months.isNotEmpty ? a.months : b.months,
       days: a.days.isNotEmpty ? a.days : b.days,
@@ -154,14 +173,20 @@ class VnstatParser {
     );
   }
 
-  static DateTime _parseUpdated(Object? raw) {
-    final map = (raw as Map?)?.cast<String, dynamic>() ?? const {};
-    final date = (map['date'] as Map?)?.cast<String, dynamic>() ?? const {};
+  static DateTime? _parseDateTime(Object? raw) {
+    if (raw is! Map) return null;
+    final map = raw.cast<String, dynamic>();
+    final date = (map['date'] as Map?)?.cast<String, dynamic>();
+    if (date == null) return null;
+    final year = _toInt(date['year']);
+    final month = _toInt(date['month']);
+    final day = _toInt(date['day']);
+    if (year <= 0 || month <= 0 || day <= 0) return null;
     final time = (map['time'] as Map?)?.cast<String, dynamic>() ?? const {};
     return DateTime(
-      _toInt(date['year']),
-      _toInt(date['month']),
-      _toInt(date['day']),
+      year,
+      month,
+      day,
       _toInt(time['hour']),
       _toInt(time['minute']),
     );

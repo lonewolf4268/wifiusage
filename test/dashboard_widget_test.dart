@@ -192,7 +192,7 @@ void main() {
     await pumpDashboard(tester);
 
     expect(find.text('Today'), findsOneWidget);
-    expect(find.text('This month'), findsOneWidget);
+    expect(find.text('THIS MONTH'), findsOneWidget);
     expect(find.text('Live now'), findsOneWidget);
     expect(find.text('Monthly data cap'), findsOneWidget);
     expect(find.textContaining('of 1.0 GiB'), findsOneWidget);

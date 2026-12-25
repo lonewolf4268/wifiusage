@@ -5,6 +5,7 @@ import 'package:window_manager/legacy.dart';
 import 'screens/dashboard_screen.dart';
 import 'services/settings_service.dart';
 import 'services/tray_service.dart';
+import 'utils/app_palette.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -53,7 +54,7 @@ Future<void> main() async {
 
   windowManager.setPreventClose(true);
   windowManager.addListener(_CloseListener(
-    () async {
+        () async {
       if (settings.closeToTray && trayAvailable) {
         await windowManager.hide();
       } else {
@@ -102,27 +103,56 @@ class _WifiUsageAppState extends State<WifiUsageApp> {
   }
 
   ThemeMode get _themeMode => switch (_settings.themeMode) {
-        'light' => ThemeMode.light,
-        'dark' => ThemeMode.dark,
-        _ => ThemeMode.system,
-      };
+    'light' => ThemeMode.light,
+    'dark' => ThemeMode.dark,
+    _ => ThemeMode.system,
+  };
+
+  ThemeData _buildTheme(Brightness brightness) {
+    final isDark = brightness == Brightness.dark;
+    final palette = isDark ? AppPalette.dark : AppPalette.light;
+    final scheme = ColorScheme.fromSeed(
+      seedColor: palette.accent,
+      brightness: brightness,
+      surface: palette.card,
+    );
+
+    return ThemeData(
+      useMaterial3: true,
+      colorScheme: scheme,
+      scaffoldBackgroundColor: palette.page,
+      dividerColor: palette.border,
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: palette.heroStart,
+        contentTextStyle: const TextStyle(
+          color: Colors.white,
+          fontFamily: 'monospace',
+        ),
+      ),
+      tooltipTheme: TooltipThemeData(
+        decoration: BoxDecoration(
+          color: palette.heroStart,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: palette.borderBright),
+        ),
+        textStyle: const TextStyle(
+          color: Colors.white,
+          fontFamily: 'monospace',
+          fontSize: 11.5,
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    const seed = Color(0xFF00696D);
     return MaterialApp(
       title: 'WiFi Usage',
       debugShowCheckedModeBanner: false,
       themeMode: _themeMode,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: seed),
-      ),
-      darkTheme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: seed,
-          brightness: Brightness.dark,
-        ),
-      ),
+      theme: _buildTheme(Brightness.light),
+      darkTheme: _buildTheme(Brightness.dark),
       home: DashboardScreen(
         initialSettings: _settings,
         settingsService: widget.settingsService,
@@ -134,8 +164,6 @@ class _WifiUsageAppState extends State<WifiUsageApp> {
   }
 }
 
-/// Bridges the deprecated-but-convenient [WindowListener] mixin, which has no
-/// constructor parameters in window_manager 0.7.x.
 class _CloseListener extends WindowListener {
   _CloseListener(this.onClose);
 

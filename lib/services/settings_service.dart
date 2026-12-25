@@ -9,7 +9,8 @@ class AppSettings {
     this.warnPercent = 80,
     this.startInTray = false,
     this.closeToTray = true,
-    this.themeMode = 'system',
+    this.themeMode = 'dark',
+    this.interfaceName,
   });
 
   /// Monthly allowance in bytes, or null when no cap is configured.
@@ -24,13 +25,16 @@ class AppSettings {
   /// 'system', 'light' or 'dark'.
   final String themeMode;
 
-  static const defaultWarnPercent = 80;
+  /// Optional network interface override (e.g. 'wlp1s0', 'wlan0').
+  /// When null, the active wireless/default interface is auto-detected.
+  final String? interfaceName;
 
+  static const defaultWarnPercent = 80;
   static const themeModeOptions = ['system', 'light', 'dark'];
 
   static String normalizeThemeMode(Object? value) {
     final text = '$value';
-    return themeModeOptions.contains(text) ? text : 'system';
+    return themeModeOptions.contains(text) ? text : 'dark';
   }
 
   AppSettings copyWith({
@@ -39,6 +43,7 @@ class AppSettings {
     bool? startInTray,
     bool? closeToTray,
     String? themeMode,
+    Object? interfaceName = _unset,
   }) {
     return AppSettings(
       monthlyCapBytes: identical(monthlyCapBytes, _unset)
@@ -48,24 +53,34 @@ class AppSettings {
       startInTray: startInTray ?? this.startInTray,
       closeToTray: closeToTray ?? this.closeToTray,
       themeMode: themeMode ?? this.themeMode,
+      interfaceName: identical(interfaceName, _unset)
+          ? this.interfaceName
+          : interfaceName as String?,
     );
   }
 
   Map<String, dynamic> toJson() => {
-        'monthlyCapBytes': monthlyCapBytes,
-        'warnPercent': warnPercent,
-        'startInTray': startInTray,
-        'closeToTray': closeToTray,
-        'themeMode': themeMode,
-      };
+    'monthlyCapBytes': monthlyCapBytes,
+    'warnPercent': warnPercent,
+    'startInTray': startInTray,
+    'closeToTray': closeToTray,
+    'themeMode': themeMode,
+    'interfaceName': interfaceName,
+  };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
+    final rawIface = json['interfaceName'];
+    final iface = rawIface is String && rawIface.trim().isNotEmpty
+        ? rawIface.trim()
+        : null;
     return AppSettings(
       monthlyCapBytes: _readInt(json['monthlyCapBytes']),
-      warnPercent: _readInt(json['warnPercent']) ?? defaultWarnPercent,
+      warnPercent:
+      (_readInt(json['warnPercent']) ?? defaultWarnPercent).clamp(50, 100),
       startInTray: json['startInTray'] == true,
       closeToTray: json['closeToTray'] != false,
       themeMode: normalizeThemeMode(json['themeMode']),
+      interfaceName: iface,
     );
   }
 
@@ -84,7 +99,8 @@ class SettingsService {
   File get _file {
     if (filePath != null) return File(filePath!);
     final home = Platform.environment['HOME'] ?? '.';
-    final configHome = Platform.environment['XDG_CONFIG_HOME'] ?? '$home/.config';
+    final configHome =
+        Platform.environment['XDG_CONFIG_HOME'] ?? '$home/.config';
     return File('$configHome/wifi_usage/settings.json');
   }
 
@@ -92,7 +108,8 @@ class SettingsService {
     try {
       final raw = await _file.readAsString();
       return AppSettings.fromJson(
-          jsonDecode(raw) as Map<String, dynamic>);
+        jsonDecode(raw) as Map<String, dynamic>,
+      );
     } catch (_) {
       return const AppSettings();
     }

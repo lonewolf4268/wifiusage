@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'vnstat_service.dart';
+
 class DependencyStatus {
   const DependencyStatus({
     required this.installed,
@@ -23,11 +25,6 @@ class DependencyException implements Exception {
 }
 
 /// Detects vnStat and installs it without requiring root.
-///
-/// On Fedora/RHEL and Debian/Ubuntu the distro package is downloaded into a
-/// temporary directory, extracted, and its binaries are placed in
-/// ~/.local/bin. A matching vnStat config, database and systemd user service
-/// are created next to the ones this app already uses.
 class DependencyService {
   const DependencyService({this.home});
 
@@ -39,14 +36,12 @@ class DependencyService {
   File get _configFile => File('$_home/.config/vnstat/vnstat.conf');
 
   List<String> get _candidates => [
-        '${_binDir.path}/vnstat',
-        '/usr/local/bin/vnstat',
-        '/usr/bin/vnstat',
-        '/usr/sbin/vnstat',
-      ];
+    '${_binDir.path}/vnstat',
+    '/usr/local/bin/vnstat',
+    '/usr/bin/vnstat',
+    '/usr/sbin/vnstat',
+  ];
 
-  /// Returns the installed vnStat, or [DependencyStatus] with
-  /// [DependencyStatus.installed] set to false.
   Future<DependencyStatus> check() async {
     for (final path in _candidates) {
       final status = await _probe(path);
@@ -79,13 +74,16 @@ class DependencyService {
   }
 
   /// Streams human-readable progress while installing.
-  Stream<String> install() async* {
+  Stream<String> install({String? interface}) async* {
+    final targetInterface = interface ?? await VnstatService.detectInterface();
+    yield 'Target network interface: $targetInterface';
+
     final id = await _distroId();
     yield 'Detected Linux distribution: ${id ?? 'unknown'}';
     if (id == null) {
       throw const DependencyException(
         'Could not determine the Linux distribution. Please install '
-        '"vnstat" with your package manager and restart the app.',
+            '"vnstat" with your package manager and restart the app.',
       );
     }
     switch (id) {
@@ -94,22 +92,22 @@ class DependencyService {
       case 'centos':
       case 'rocky':
       case 'almalinux':
-        yield* _installWithDnf();
+        yield* _installWithDnf(targetInterface);
       case 'debian':
       case 'ubuntu':
       case 'linuxmint':
       case 'pop':
-        yield* _installWithApt();
+        yield* _installWithApt(targetInterface);
       default:
         throw DependencyException(
           'Automatic installation is supported on Fedora/RHEL and '
-          'Debian/Ubuntu (detected: $id). Please install "vnstat" with your '
-          'package manager and restart the app.',
+              'Debian/Ubuntu (detected: $id). Please install "vnstat" with your '
+              'package manager and restart the app.',
         );
     }
   }
 
-  Stream<String> _installWithDnf() async* {
+  Stream<String> _installWithDnf(String targetInterface) async* {
     yield 'Checking required tools (dnf, rpm2cpio, cpio)...';
     for (final tool in const ['dnf', 'rpm2cpio', 'cpio']) {
       if (!await _hasCommand(tool)) {
@@ -123,7 +121,8 @@ class DependencyService {
       final download = await _shell('dnf download -y vnstat', workDir: tmp.path);
       if (download.exitCode != 0) {
         throw DependencyException(
-            'Could not download vnStat:\n${_tail(download.stderr)}');
+          'Could not download vnStat:\n${_tail(download.stderr)}',
+        );
       }
 
       final rpm = _findFile(tmp, prefix: 'vnstat-', suffix: '.rpm');
@@ -131,15 +130,18 @@ class DependencyService {
         throw const DependencyException('vnStat package was not downloaded.');
       }
       yield 'Extracting ${rpm.uri.pathSegments.last}...';
-      final extract =
-          await _shell('rpm2cpio ${_q(rpm.path)} | cpio -idmu', workDir: tmp.path);
+      final extract = await _shell(
+        'rpm2cpio ${_q(rpm.path)} | cpio -idmu',
+        workDir: tmp.path,
+      );
       if (extract.exitCode != 0) {
         throw DependencyException(
-            'Could not extract the package:\n${_tail(extract.stderr)}');
+          'Could not extract the package:\n${_tail(extract.stderr)}',
+        );
       }
 
-      _copyBinaries(tmp);
-      yield* _setupAndStart();
+      await _copyBinaries(tmp);
+      yield* _setupAndStart(targetInterface);
     } finally {
       try {
         await tmp.delete(recursive: true);
@@ -147,7 +149,7 @@ class DependencyService {
     }
   }
 
-  Stream<String> _installWithApt() async* {
+  Stream<String> _installWithApt(String targetInterface) async* {
     yield 'Checking required tools (apt-get, dpkg-deb)...';
     for (final tool in const ['apt-get', 'dpkg-deb']) {
       if (!await _hasCommand(tool)) {
@@ -159,10 +161,11 @@ class DependencyService {
     try {
       yield 'Downloading the vnStat package from the apt repository...';
       final download =
-          await _shell('apt-get download vnstat', workDir: tmp.path);
+      await _shell('apt-get download vnstat', workDir: tmp.path);
       if (download.exitCode != 0) {
         throw DependencyException(
-            'Could not download vnStat:\n${_tail(download.stderr)}');
+          'Could not download vnStat:\n${_tail(download.stderr)}',
+        );
       }
 
       final deb = _findFile(tmp, prefix: 'vnstat_', suffix: '.deb');
@@ -171,14 +174,15 @@ class DependencyService {
       }
       yield 'Extracting ${deb.uri.pathSegments.last}...';
       final extract =
-          await _shell('dpkg-deb -x ${_q(deb.path)} ${_q(tmp.path)}');
+      await _shell('dpkg-deb -x ${_q(deb.path)} ${_q(tmp.path)}');
       if (extract.exitCode != 0) {
         throw DependencyException(
-            'Could not extract the package:\n${_tail(extract.stderr)}');
+          'Could not extract the package:\n${_tail(extract.stderr)}',
+        );
       }
 
-      _copyBinaries(tmp);
-      yield* _setupAndStart();
+      await _copyBinaries(tmp);
+      yield* _setupAndStart(targetInterface);
     } finally {
       try {
         await tmp.delete(recursive: true);
@@ -186,31 +190,38 @@ class DependencyService {
     }
   }
 
-  void _copyBinaries(Directory packageRoot) {
+  Future<void> _copyBinaries(Directory packageRoot) async {
     final sourceBin = File('${packageRoot.path}/usr/bin/vnstat');
     final sourceDaemon = File('${packageRoot.path}/usr/bin/vnstatd');
     if (!sourceBin.existsSync()) {
       throw const DependencyException(
-          'Unexpected package layout: vnstat binary not found.');
+        'Unexpected package layout: vnstat binary not found.',
+      );
     }
     _binDir.createSync(recursive: true);
-    sourceBin.copySync('${_binDir.path}/vnstat');
+    final destBin = '${_binDir.path}/vnstat';
+    sourceBin.copySync(destBin);
+    await _shell('chmod +x ${_q(destBin)}');
+
     if (sourceDaemon.existsSync()) {
-      sourceDaemon.copySync('${_binDir.path}/vnstatd');
+      final destDaemon = '${_binDir.path}/vnstatd';
+      sourceDaemon.copySync(destDaemon);
+      await _shell('chmod +x ${_q(destDaemon)}');
     }
   }
 
-  Stream<String> _setupAndStart() async* {
+  Stream<String> _setupAndStart(String targetInterface) async* {
     yield 'Writing vnStat configuration...';
-    await _ensureConfig();
+    await _ensureConfig(targetInterface);
 
     yield 'Creating the vnStat database...';
     final init = await _shell(
-      '"${_binDir.path}/vnstatd" --config "${_configFile.path}" --initdb',
+      '${_q('${_binDir.path}/vnstatd')} --config ${_q(_configFile.path)} --initdb',
     );
     if (init.exitCode != 0) {
       throw DependencyException(
-          'Database creation failed:\n${_tail(init.stderr)}');
+        'Database creation failed:\n${_tail(init.stderr)}',
+      );
     }
 
     yield 'Enabling the background service...';
@@ -225,18 +236,19 @@ class DependencyService {
     final status = await check();
     if (!status.installed) {
       throw const DependencyException(
-          'Installation finished but vnStat is still unavailable.');
+        'Installation finished but vnStat is still unavailable.',
+      );
     }
     yield 'vnStat ready: ${status.version}';
   }
 
-  Future<void> _ensureConfig() async {
+  Future<void> _ensureConfig(String targetInterface) async {
     Directory(_configFile.parent.path).createSync(recursive: true);
     if (_configFile.existsSync()) return;
     await _configFile.writeAsString('''
 ; vnStat configuration created by WiFi Usage
 DatabaseDir "$_home/.local/share/vnstat"
-Interface "wlp1s0"
+Interface "$targetInterface"
 UseLogging 0
 CreateDirs 1
 UpdateInterval 20
@@ -259,7 +271,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${_binDir.path}/vnstatd --nodaemon --config ${_configFile.path}
+ExecStart="${_binDir.path}/vnstatd" --nodaemon --config "${_configFile.path}"
 Restart=on-failure
 RestartSec=5
 
@@ -298,7 +310,11 @@ WantedBy=default.target
     );
   }
 
-  File? _findFile(Directory dir, {required String prefix, required String suffix}) {
+  File? _findFile(
+      Directory dir, {
+        required String prefix,
+        required String suffix,
+      }) {
     for (final entity in dir.listSync()) {
       if (entity is! File) continue;
       final name = entity.uri.pathSegments.last;
@@ -315,6 +331,5 @@ WantedBy=default.target
         : '... ${lines.sublist(lines.length - 6).join('\n')}';
   }
 
-  static String _q(String value) =>
-      "'${value.replaceAll("'", r"'\''")}'";
+  static String _q(String value) => "'${value.replaceAll("'", r"'\''")}'";
 }

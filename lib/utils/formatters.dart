@@ -1,7 +1,7 @@
-// Human-friendly byte and rate formatting helpers.
+// Human-friendly byte, rate, and date/time formatting helpers.
 
 String formatBytes(num bytes, {int decimals = 1}) {
-  if (bytes < 0) bytes = 0;
+  if (bytes <= 0) return '0 B';
   if (bytes < 1024) return '${bytes.round()} B';
 
   const units = ['KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
@@ -21,6 +21,7 @@ String formatRate(num bytesPerSecond, {int decimals = 1}) =>
 String formatMbps(double mbps) {
   if (mbps >= 1000) return '${(mbps / 1000).toStringAsFixed(2)} Gbps';
   if (mbps >= 1) return '${mbps.toStringAsFixed(1)} Mbps';
+  if (mbps <= 0) return '0 Kbps';
   return '${(mbps * 1000).toStringAsFixed(0)} Kbps';
 }
 
@@ -60,6 +61,9 @@ const _monthAbbreviations = [
 String formatShortMonth(DateTime date) => _monthAbbreviations[date.month - 1];
 
 String formatShortDate(DateTime date) => '${date.day}/${date.month}';
+
+String formatIsoDate(DateTime date) =>
+    '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
 
 String formatClock(DateTime date) =>
     '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';

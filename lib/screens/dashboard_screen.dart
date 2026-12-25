@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -8,7 +9,12 @@ import '../services/dependency_service.dart';
 import '../services/network_service.dart';
 import '../services/settings_service.dart';
 import '../services/vnstat_service.dart';
+import '../utils/app_palette.dart';
 import '../utils/formatters.dart';
+import '../widgets/hero_telemetry_banner.dart';
+import '../widgets/network_card.dart';
+import '../widgets/panel.dart';
+import '../widgets/settings_dialog.dart';
 import '../widgets/stat_card.dart';
 import '../widgets/traffic_chart.dart';
 
@@ -16,13 +22,13 @@ enum ChartRange { fiveMinutes, hourly, daily, monthly, yearly, topDays }
 
 extension ChartRangeX on ChartRange {
   String get label => switch (this) {
-        ChartRange.fiveMinutes => '5 min',
-        ChartRange.hourly => 'Last 24h',
-        ChartRange.daily => 'Daily',
-        ChartRange.monthly => 'Monthly',
-        ChartRange.yearly => 'Yearly',
-        ChartRange.topDays => 'Top days',
-      };
+    ChartRange.fiveMinutes => '5m',
+    ChartRange.hourly => '24h',
+    ChartRange.daily => 'Daily',
+    ChartRange.monthly => 'Monthly',
+    ChartRange.yearly => 'Yearly',
+    ChartRange.topDays => 'Top',
+  };
 }
 
 class DashboardScreen extends StatefulWidget {
@@ -52,15 +58,13 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
-  late final VnstatService _service =
-      widget.service ?? const VnstatService();
+  static const _tabular = [FontFeature.tabularFigures()];
 
   AppSettings _settings = const AppSettings();
 
   VnstatData? _data;
   String? _error;
-  bool _loading = true;
-  ChartMetric _metric = ChartMetric.download;
+  ChartMetric _metric = ChartMetric.total;
   ChartRange _range = ChartRange.daily;
 
   bool _dependenciesMissing = false;
@@ -77,6 +81,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   String _speedStatus = '';
   SpeedTestResult? _speedResult;
   String? _speedError;
+  void Function()? _cancelSpeedTest;
 
   double _downRate = 0;
   double _upRate = 0;
@@ -85,6 +90,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Timer? _refreshTimer;
   Timer? _liveTimer;
+
+  VnstatService get _activeService =>
+      widget.service ?? VnstatService(interface: _settings.interfaceName);
 
   DependencyService get _dependencyService =>
       widget.dependencyService ?? const DependencyService();
@@ -98,11 +106,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _settings = widget.initialSettings;
     unawaited(_bootstrap());
     unawaited(_loadNetworkInfo());
-    _refreshTimer =
-        Timer.periodic(const Duration(seconds: 30), (_) => unawaited(_load()));
+    _refreshTimer = Timer.periodic(
+      const Duration(seconds: 30),
+          (_) {
+        if (!_dependenciesMissing && !_installing) {
+          unawaited(_load());
+        }
+      },
+    );
     _liveTimer = Timer.periodic(
       const Duration(seconds: 2),
-      (_) => unawaited(_sampleLive()),
+          (_) {
+        if (!_dependenciesMissing && !_installing) {
+          unawaited(_sampleLive());
+        }
+      },
     );
   }
 
@@ -110,21 +128,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void dispose() {
     _refreshTimer?.cancel();
     _liveTimer?.cancel();
+    _cancelSpeedTest?.call();
     _logScrollController.dispose();
     super.dispose();
   }
 
   /// Checks for vnStat before touching any data.
   Future<void> _bootstrap() async {
-    setState(() => _loading = true);
     final status = await _dependencyService.check();
     if (!mounted) return;
     setState(() => _dependenciesMissing = !status.installed);
-    if (!status.installed) {
-      setState(() => _loading = false);
-      return;
-    }
-    await _load();
+    if (!status.installed) return;
+    await Future.wait([_load(), _sampleLive()]);
   }
 
   Future<void> _installDependencies() async {
@@ -134,14 +149,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _installLog = '';
     });
     try {
-      await for (final line in _dependencyService.install()) {
+      await for (final line in _dependencyService.install(
+        interface: _settings.interfaceName,
+      )) {
         if (!mounted) return;
         setState(() => _installLog += '$line\n');
-        if (_logScrollController.hasClients) {
-          _logScrollController.jumpTo(
-            _logScrollController.position.maxScrollExtent,
-          );
-        }
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_logScrollController.hasClients) {
+            _logScrollController.jumpTo(
+              _logScrollController.position.maxScrollExtent,
+            );
+          }
+        });
       }
       await _bootstrap();
       if (mounted && !_dependenciesMissing) {
@@ -160,7 +179,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Future<void> _load() async {
     try {
-      final data = await _service.load();
+      final data = await _activeService.load();
       if (!mounted) return;
       setState(() {
         _data = data;
@@ -169,14 +188,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = e.toString());
-    } finally {
-      if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<void> _sampleLive() async {
     try {
-      final totals = await _service.totals();
+      final totals = await _activeService.totals();
       if (!mounted) return;
       final now = DateTime.now();
       final last = _lastTotals;
@@ -196,11 +213,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _lastTotals = totals;
       _lastSampleTime = now;
     } catch (_) {
-      // A transient sampling error shouldn't break the dashboard.
+      // Transient sysfs/CLI sampling errors should not disrupt the HUD.
     }
   }
 
   Future<void> _loadNetworkInfo() async {
+    if (mounted && !_networkLoading) {
+      setState(() => _networkLoading = true);
+    }
     try {
       final interfaces = await _networkService.localIpv4();
       final publicInfo = await _networkService.fetchPublicInfo();
@@ -219,231 +239,218 @@ class _DashboardScreenState extends State<DashboardScreen> {
     setState(() {
       _speedRunning = true;
       _speedError = null;
-      _speedStatus = 'Starting…';
+      _speedStatus = 'Connecting…';
     });
     try {
       final result = await _networkService.runSpeedTest(
         onStatus: (status) {
           if (mounted) setState(() => _speedStatus = status);
         },
+        onRegisterCancel: (cancel) => _cancelSpeedTest = cancel,
       );
       if (!mounted) return;
       setState(() {
         _speedResult = result;
         _speedStatus = '';
       });
+    } on SpeedTestCancelledException {
+      if (mounted) {
+        setState(() {
+          _speedStatus = '';
+          _speedError = null;
+        });
+      }
     } catch (e) {
       if (mounted) setState(() => _speedError = e.toString());
     } finally {
+      _cancelSpeedTest = null;
       if (mounted) setState(() => _speedRunning = false);
     }
   }
 
   Future<void> _openSettings() async {
-    final capController = TextEditingController(
-      text: _settings.monthlyCapBytes == null
-          ? ''
-          : (_settings.monthlyCapBytes! / (1024 * 1024 * 1024))
-              .toStringAsFixed(2),
-    );
-    var startInTray = _settings.startInTray;
-    var closeToTray = _settings.closeToTray;
-    var warnPercent = _settings.warnPercent;
-    var themeMode = _settings.themeMode;
+    final interfaces = await VnstatService.availableInterfaces();
+    if (!mounted) return;
 
-    final saved = await showDialog<bool>(
+    final updated = await showDialog<AppSettings>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setState) => AlertDialog(
-          title: const Text('Settings'),
-          content: SizedBox(
-            width: 380,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('Theme'),
-                SegmentedButton<String>(
-                  segments: const [
-                    ButtonSegment(value: 'system', label: Text('System')),
-                    ButtonSegment(value: 'light', label: Text('Light')),
-                    ButtonSegment(value: 'dark', label: Text('Dark')),
-                  ],
-                  selected: {themeMode},
-                  showSelectedIcon: false,
-                  onSelectionChanged: (selection) =>
-                      setState(() => themeMode = selection.first),
-                ),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: capController,
-                  decoration: const InputDecoration(
-                    labelText: 'Monthly data cap',
-                    suffixText: 'GiB',
-                  ),
-                  keyboardType:
-                      const TextInputType.numberWithOptions(decimal: true),
-                ),
-                const SizedBox(height: 8),
-                Text('Warn at $warnPercent% of the cap'),
-                Slider(
-                  value: warnPercent.toDouble(),
-                  min: 50,
-                  max: 100,
-                  divisions: 10,
-                  label: '$warnPercent%',
-                  onChanged: (value) =>
-                      setState(() => warnPercent = value.round()),
-                ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Start minimized to tray'),
-                  value: startInTray,
-                  onChanged: (value) => setState(() => startInTray = value),
-                ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Close button minimizes to tray'),
-                  value: closeToTray,
-                  onChanged: (value) => setState(() => closeToTray = value),
-                ),
-                if (!widget.trayAvailable)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      'Note: no tray host was found in this session, so the '
-                      'tray options have no effect until one is available.',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: Theme.of(context).colorScheme.onSurfaceVariant,
-                          ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Save'),
-            ),
-          ],
-        ),
+      builder: (_) => SettingsDialog(
+        initialSettings: _settings,
+        availableInterfaces: interfaces,
+        trayAvailable: widget.trayAvailable,
       ),
     );
+    if (updated == null || !mounted) return;
 
-    if (saved == true) {
-      final gib = double.tryParse(capController.text.trim());
-      final updated = _settings.copyWith(
-        monthlyCapBytes: (gib == null || gib <= 0)
-            ? null
-            : (gib * 1024 * 1024 * 1024).round(),
-        warnPercent: warnPercent,
-        startInTray: startInTray,
-        closeToTray: closeToTray,
-        themeMode: themeMode,
-      );
-      setState(() => _settings = updated);
-      await widget.settingsService.save(updated);
-      widget.onSettingsChanged?.call(updated);
+    final interfaceChanged = updated.interfaceName != _settings.interfaceName;
+    setState(() {
+      _settings = updated;
+      if (interfaceChanged) {
+        _lastTotals = null;
+        _lastSampleTime = null;
+        _downRate = 0;
+        _upRate = 0;
+        _data = null;
+        _error = null;
+      }
+    });
+    await widget.settingsService.save(updated);
+    widget.onSettingsChanged?.call(updated);
+    if (interfaceChanged) {
+      unawaited(_bootstrap());
     }
-    capController.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final palette = AppPalette.of(context);
     final data = _data;
     final now = DateTime.now();
     final today = data?.entryForDay(now);
     final month = data?.entryForMonth(now.year, now.month);
 
     return Scaffold(
-      appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+      backgroundColor: palette.page,
+      body: SafeArea(
+        bottom: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Text('WiFi Usage'),
-            if (data != null)
-              Text(
-                '${data.interfaceName} · updated ${formatClock(data.updated)}',
-                style: theme.textTheme.bodySmall,
-              ),
+            _buildHeader(theme, palette, data),
+            Divider(height: 1, color: palette.border),
+            Expanded(child: _buildBody(context, data, today, month)),
           ],
         ),
-        actions: [
+      ),
+    );
+  }
+
+  Widget _buildHeader(ThemeData theme, AppPalette palette, VnstatData? data) {
+    final activeIface = data?.interfaceName.isNotEmpty == true
+        ? data!.interfaceName
+        : (_settings.interfaceName ?? 'auto');
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 10, 12, 10),
+      child: Row(
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [palette.heroStart, palette.heroEnd],
+              ),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: palette.heroBorder),
+            ),
+            child: Icon(Icons.wifi_rounded, color: palette.accent, size: 20),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        'WiFi Usage',
+                        style: theme.textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.4,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: palette.chipTrack,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: palette.border),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: _dependenciesMissing
+                                  ? palette.warning
+                                  : palette.positive,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            activeIface,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontFamily: 'monospace',
+                              color: palette.textPrimary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                if (data != null)
+                  Text(
+                    'vnstat synced ${formatClock(data.updated)} · live 2s sysfs',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: palette.mutedText,
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                    ),
+                  ),
+              ],
+            ),
+          ),
           IconButton(
-            icon: const Icon(Icons.settings_outlined),
+            icon: Icon(Icons.tune_rounded, color: palette.mutedText),
             tooltip: 'Settings',
             onPressed: _openSettings,
           ),
           IconButton(
-            icon: const Icon(Icons.refresh),
-            tooltip: 'Refresh',
-            onPressed: () => unawaited(_bootstrap()),
+            icon: Icon(Icons.refresh_rounded, color: palette.mutedText),
+            tooltip: 'Refresh traffic data',
+            onPressed: () => unawaited(
+              _dependenciesMissing ? _bootstrap() : _load(),
+            ),
           ),
-          const SizedBox(width: 8),
         ],
       ),
-      body: _buildBody(context, data, today, month),
     );
   }
 
   Widget _buildBody(
-    BuildContext context,
-    VnstatData? data,
-    TrafficEntry? today,
-    TrafficEntry? month,
-  ) {
-    final theme = Theme.of(context);
-
-    if (_installing) {
-      return _buildInstallProgress(context);
-    }
-
-    if (data == null && _dependenciesMissing) {
-      return _buildMissingView(context);
-    }
-
-    if (data == null && _error != null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.error_outline, size: 44),
-              const SizedBox(height: 12),
-              Text('Could not read vnStat data',
-                  style: theme.textTheme.titleMedium),
-              const SizedBox(height: 8),
-              Text(
-                _error!,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall
-                    ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-              ),
-              const SizedBox(height: 16),
-              FilledButton.icon(
-                onPressed: () => unawaited(_load()),
-                icon: const Icon(Icons.refresh),
-                label: const Text('Retry'),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    if (data == null && _loading) {
+      BuildContext context,
+      VnstatData? data,
+      TrafficEntry? today,
+      TrafficEntry? month,
+      ) {
+    if (_installing) return _buildInstallProgress(context);
+    if (data == null && _dependenciesMissing) return _buildMissingView(context);
+    if (data == null && _error != null) return _buildErrorView(context);
+    if (data == null) {
       return const Center(child: CircularProgressIndicator());
     }
 
+    final theme = Theme.of(context);
+    final palette = AppPalette.of(context);
     final now = DateTime.now();
-    final daysOfThisMonth = data!.days
+
+    final daysOfThisMonth = data.days
         .where((e) => e.date.year == now.year && e.date.month == now.month)
         .toList(growable: false);
     final months = data.months.reversed.toList(growable: false);
@@ -453,64 +460,118 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
     late List<TrafficEntry> chartEntries;
     String Function(TrafficEntry entry)? chartLabelBuilder;
+    String Function(TrafficEntry entry)? chartTooltipBuilder;
+
     switch (_range) {
       case ChartRange.fiveMinutes:
         chartEntries = data.lastFiveMinutes(24);
-        chartLabelBuilder = (entry) =>
-            '${entry.date.hour.toString().padLeft(2, '0')}:'
-            '${entry.date.minute.toString().padLeft(2, '0')}';
+        chartLabelBuilder = (entry) => formatClock(entry.date);
       case ChartRange.hourly:
         chartEntries = data.lastHours(24);
-        chartLabelBuilder = (entry) =>
-            '${entry.date.hour.toString().padLeft(2, '0')}:00';
+        chartLabelBuilder =
+            (entry) => '${entry.date.hour.toString().padLeft(2, '0')}:00';
       case ChartRange.daily:
         chartEntries = daysOfThisMonth;
+        chartTooltipBuilder = (entry) => formatShortDate(entry.date);
       case ChartRange.monthly:
         chartEntries = recentMonths;
         chartLabelBuilder = (entry) => formatShortMonth(entry.date);
+        chartTooltipBuilder = (entry) => formatMonthYear(entry.date);
       case ChartRange.yearly:
         chartEntries = data.years;
         chartLabelBuilder = (entry) => '${entry.date.year}';
       case ChartRange.topDays:
         chartEntries = data.topDays;
-        chartLabelBuilder = (entry) => '${entry.date.day}/${entry.date.month}';
+        chartLabelBuilder = (entry) => formatShortDate(entry.date);
+        chartTooltipBuilder = (entry) => formatIsoDate(entry.date);
     }
 
+    final previousMonth = data.months.length >= 2
+        ? data.months[data.months.length - 2]
+        : null;
+    final monthTotal = month?.total ?? 0;
+    final monthDelta = (previousMonth == null || previousMonth.total <= 0)
+        ? null
+        : (monthTotal - previousMonth.total) / previousMonth.total * 100;
+
+    final trackedDaysCount = math.max(1, daysOfThisMonth.length);
+    final dailyAverage = monthTotal / trackedDaysCount;
+    final daysInMonth = DateTime(now.year, now.month + 1, 0).day;
+    final projectedMonthTotal = (dailyAverage * daysInMonth).round();
+
+    final cap = _settings.monthlyCapBytes;
+    final hasCap = cap != null && cap > 0;
+
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+      padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          HeroTelemetryBanner(
+            data: data,
+            month: month,
+            previousMonth: previousMonth,
+            monthDelta: monthDelta,
+            downRate: _downRate,
+            upRate: _upRate,
+            projectedMonthTotal: projectedMonthTotal,
+          ),
+          const SizedBox(height: 14),
           LayoutBuilder(
             builder: (context, constraints) {
+              final todayRx = today?.rx ?? 0;
+              final todayTotal = today?.total ?? 0;
+              final todayRxRatio =
+              todayTotal > 0 ? (todayRx / todayTotal).clamp(0.0, 1.0) : 0.5;
+
               final cards = <Widget>[
                 StatCard(
                   label: 'Today',
-                  value: formatBytes(today?.total ?? 0),
+                  value: formatBytes(todayTotal),
                   details:
-                      '↓ ${formatBytes(today?.rx ?? 0)}  ·  ↑ ${formatBytes(today?.tx ?? 0)}',
+                  '↓ ${formatBytes(todayRx)}  ·  ↑ ${formatBytes(today?.tx ?? 0)}',
                   icon: Icons.today_outlined,
-                  accent: theme.colorScheme.primary,
+                  accent: palette.download,
+                  footer: ClipRRect(
+                    borderRadius: BorderRadius.circular(999),
+                    child: SizedBox(
+                      height: 4,
+                      child: Row(
+                        children: [
+                          Expanded(
+                            flex: (todayRxRatio * 1000).round().clamp(1, 999),
+                            child: Container(color: palette.download),
+                          ),
+                          Expanded(
+                            flex: ((1 - todayRxRatio) * 1000)
+                                .round()
+                                .clamp(1, 999),
+                            child: Container(color: palette.upload),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
                 StatCard(
-                  label: 'This month',
-                  value: formatBytes(month?.total ?? 0),
-                  details:
-                      '↓ ${formatBytes(month?.rx ?? 0)}  ·  ↑ ${formatBytes(month?.tx ?? 0)}',
-                  icon: Icons.calendar_month_outlined,
-                  accent: theme.colorScheme.secondary,
-                ),
-                StatCard(
-                  label: 'Live now',
+                  label: 'Live Throughput',
                   value: formatRate(_downRate),
                   details: '↑ ${formatRate(_upRate)} upload',
-                  icon: Icons.speed_outlined,
-                  accent: theme.colorScheme.tertiary,
+                  icon: Icons.bolt_rounded,
+                  accent: palette.total,
+                ),
+                StatCard(
+                  label: 'Daily Average',
+                  value: formatBytes(dailyAverage.round()),
+                  details:
+                  'across $trackedDaysCount tracked day${trackedDaysCount == 1 ? '' : 's'}',
+                  icon: Icons.trending_up_rounded,
+                  accent: palette.upload,
                 ),
               ];
 
-              const gap = SizedBox(width: 12, height: 12);
-              if (constraints.maxWidth >= 900) {
+              const gap = SizedBox(width: 14, height: 14);
+              if (constraints.maxWidth >= 860) {
                 return IntrinsicHeight(
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -534,170 +595,325 @@ class _DashboardScreenState extends State<DashboardScreen> {
               );
             },
           ),
-          const SizedBox(height: 12),
-          _buildCapCard(theme, data, month),
-          if (_settings.monthlyCapBytes != null &&
-              _settings.monthlyCapBytes! > 0)
-            const SizedBox(height: 12),
-          _buildNetworkCard(theme),
-          const SizedBox(height: 12),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Wrap(
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      Text('Usage', style: theme.textTheme.titleMedium),
-                      SegmentedButton<ChartRange>(
-                        segments: [
-                          for (final range in ChartRange.values)
-                            ButtonSegment(value: range, label: Text(range.label)),
-                        ],
-                        selected: {_range},
-                        showSelectedIcon: false,
-                        onSelectionChanged: (selection) =>
-                            setState(() => _range = selection.first),
-                      ),
-                      SegmentedButton<ChartMetric>(
-                        segments: const [
-                          ButtonSegment(
-                            value: ChartMetric.download,
-                            label: Text('Download'),
-                          ),
-                          ButtonSegment(
-                            value: ChartMetric.upload,
-                            label: Text('Upload'),
-                          ),
-                          ButtonSegment(
-                            value: ChartMetric.total,
-                            label: Text('Total'),
-                          ),
-                        ],
-                        selected: {_metric},
-                        showSelectedIcon: false,
-                        onSelectionChanged: (selection) =>
-                            setState(() => _metric = selection.first),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  TrafficChart(
-                    entries: chartEntries,
-                    metric: _metric,
-                    labelBuilder: chartLabelBuilder,
-                  ),
+          const SizedBox(height: 14),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final chartPanel = _buildChartPanel(
+                palette,
+                chartEntries,
+                chartLabelBuilder,
+                chartTooltipBuilder,
+              );
+              final side = <Widget>[
+                if (hasCap) ...[
+                  _buildCapCard(theme, palette, month),
+                  const SizedBox(height: 14),
                 ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                    child: Text('Monthly history',
-                        style: theme.textTheme.titleMedium),
-                  ),
-                  if (months.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.all(16),
-                      child: Text('No monthly data yet.'),
-                    )
-                  else
-                    for (final entry in months)
-                      ListTile(
-                        leading:
-                            const Icon(Icons.calendar_view_month_outlined),
-                        title: Text(formatMonthYear(entry.date)),
-                        subtitle: Text(
-                          '↓ ${formatBytes(entry.rx)}  ·  ↑ ${formatBytes(entry.tx)}',
-                        ),
-                        trailing: Text(
-                          formatBytes(entry.total),
-                          style: theme.textTheme.titleSmall,
-                        ),
+                NetworkCard(
+                  localInterfaces: _localInterfaces,
+                  publicInfo: _publicInfo,
+                  networkLoading: _networkLoading,
+                  speedRunning: _speedRunning,
+                  speedStatus: _speedStatus,
+                  speedResult: _speedResult,
+                  speedError: _speedError,
+                  onRunSpeedTest: () => unawaited(_runSpeedTest()),
+                  onCancelSpeedTest: () => _cancelSpeedTest?.call(),
+                  onRefreshNetwork: () => unawaited(_loadNetworkInfo()),
+                ),
+                const SizedBox(height: 14),
+                _buildHistoryPanel(theme, palette, months),
+              ];
+
+              if (constraints.maxWidth >= 1000) {
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(flex: 5, child: chartPanel),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      flex: 4,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: side,
                       ),
+                    ),
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  chartPanel,
+                  const SizedBox(height: 14),
+                  ...side,
                 ],
-              ),
-            ),
+              );
+            },
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 14),
           Text(
-            'Tracked locally by vnStat since ${data.updated.year}-${data.updated.month.toString().padLeft(2, '0')}-${data.updated.day.toString().padLeft(2, '0')}. '
-            'Usage before that date is not included.',
+            'Tracked locally by vnStat since ${formatIsoDate(data.firstTrackedDate)}. '
+                'Hover any bar for exact ↓ Rx / ↑ Tx breakdown.',
             textAlign: TextAlign.center,
-            style: theme.textTheme.bodySmall
-                ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: palette.mutedText,
+              fontFamily: 'monospace',
+              fontSize: 11,
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildCapCard(ThemeData theme, VnstatData data, TrafficEntry? month) {
-    final cap = _settings.monthlyCapBytes;
-    if (cap == null || cap <= 0) return const SizedBox.shrink();
+  Widget _buildChartPanel(
+      AppPalette palette,
+      List<TrafficEntry> entries,
+      String Function(TrafficEntry entry)? labelBuilder,
+      String Function(TrafficEntry entry)? tooltipLabelBuilder,
+      ) {
+    return Panel(
+      title: 'Traffic Telemetry',
+      tag: '${entries.length} samples',
+      accent: palette.download,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              _PillTabGroup<ChartRange>(
+                items: ChartRange.values,
+                selected: _range,
+                labelOf: (r) => r.label,
+                onSelected: (r) => setState(() => _range = r),
+              ),
+              _PillTabGroup<ChartMetric>(
+                items: ChartMetric.values,
+                selected: _metric,
+                labelOf: (m) => m.label,
+                onSelected: (m) => setState(() => _metric = m),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          TrafficChart(
+            entries: entries,
+            metric: _metric,
+            labelBuilder: labelBuilder,
+            tooltipLabelBuilder: tooltipLabelBuilder,
+            height: 290,
+          ),
+        ],
+      ),
+    );
+  }
 
+  Widget _buildCapCard(
+      ThemeData theme,
+      AppPalette palette,
+      TrafficEntry? month,
+      ) {
+    final cap = _settings.monthlyCapBytes!;
     final used = month?.total ?? 0;
     final ratio = (used / cap).clamp(0.0, 1.0);
-    final percent = ratio * 100;
+    final percent = used / cap * 100;
 
     final Color color;
     final String status;
     if (percent >= 100) {
-      color = Colors.red;
-      status = 'Limit reached';
+      color = palette.negative;
+      status = 'LIMIT REACHED';
     } else if (percent >= _settings.warnPercent) {
-      color = Colors.orange;
-      status = 'Approaching limit';
+      color = palette.warning;
+      status = 'APPROACHING LIMIT';
     } else {
-      color = theme.colorScheme.primary;
-      status = 'Within limit';
+      color = palette.positive;
+      status = 'WITHIN LIMIT';
     }
 
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.data_usage_outlined, size: 20, color: color),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text('Monthly data cap', style: theme.textTheme.titleMedium),
-                ),
-                Text(
-                  '${formatBytes(used)} of ${formatBytes(cap)}',
-                  style: theme.textTheme.titleSmall,
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            LinearProgressIndicator(
+    return Panel(
+      title: 'Monthly Cap',
+      subtitle: '$status · ${percent.toStringAsFixed(1)}% used',
+      accent: color,
+      trailing: Text(
+        '${formatBytes(used)}\n/ ${formatBytes(cap)}',
+        textAlign: TextAlign.right,
+        style: theme.textTheme.labelMedium?.copyWith(
+          color: palette.mutedText,
+          fontFamily: 'monospace',
+          fontFeatures: _tabular,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: LinearProgressIndicator(
               value: ratio,
               color: color,
-              backgroundColor: theme.colorScheme.outlineVariant,
+              backgroundColor: palette.chipTrack,
               minHeight: 8,
             ),
-            const SizedBox(height: 8),
-            Text(
-              '$status · ${percent.toStringAsFixed(1)}% used',
-              style: theme.textTheme.bodySmall
-                  ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            used >= cap
+                ? 'Exceeded by ${formatBytes(used - cap)}'
+                : '${formatBytes(cap - used)} remaining this month',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: color,
+              fontFamily: 'monospace',
+              fontWeight: FontWeight.w600,
+              fontFeatures: _tabular,
             ),
-          ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHistoryPanel(
+      ThemeData theme,
+      AppPalette palette,
+      List<TrafficEntry> months,
+      ) {
+    final maxTotal = months.fold<int>(0, (a, e) => a > e.total ? a : e.total);
+    final now = DateTime.now();
+
+    return Panel(
+      title: 'Monthly History',
+      tag: months.isEmpty ? null : '${months.length} mo',
+      accent: palette.upload,
+      child: months.isEmpty
+          ? Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Text(
+          'No monthly data recorded yet.',
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: palette.mutedText,
+            fontFamily: 'monospace',
+          ),
+        ),
+      )
+          : Column(
+        children: [
+          for (final entry in months)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Tooltip(
+                message:
+                '↓ ${formatBytes(entry.rx)}   ↑ ${formatBytes(entry.tx)}',
+                child: Row(
+                  children: [
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(minWidth: 74),
+                      child: Text(
+                        '${formatShortMonth(entry.date)} ${entry.date.year}',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: entry.date.year == now.year &&
+                              entry.date.month == now.month
+                              ? palette.accent
+                              : palette.mutedText,
+                          fontFamily: 'monospace',
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: LinearProgressIndicator(
+                          value: maxTotal == 0
+                              ? 0.0
+                              : entry.total / maxTotal,
+                          minHeight: 7,
+                          color: entry.date.year == now.year &&
+                              entry.date.month == now.month
+                              ? palette.accent
+                              : palette.upload,
+                          backgroundColor: palette.chipTrack,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Text(
+                      formatBytes(entry.total),
+                      textAlign: TextAlign.end,
+                      style: theme.textTheme.labelLarge?.copyWith(
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.w700,
+                        fontFeatures: _tabular,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildErrorView(BuildContext context) {
+    final theme = Theme.of(context);
+    final palette = AppPalette.of(context);
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 460),
+          decoration: BoxDecoration(
+            color: palette.card,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: palette.border),
+          ),
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.error_outline, size: 44, color: palette.negative),
+              const SizedBox(height: 12),
+              Text(
+                'Could not read vnStat data',
+                style: theme.textTheme.titleMedium,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: palette.mutedText,
+                  fontFamily: 'monospace',
+                ),
+              ),
+              const SizedBox(height: 18),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _openSettings,
+                    icon: const Icon(Icons.tune_rounded, size: 18),
+                    label: const Text('Change interface'),
+                  ),
+                  FilledButton.icon(
+                    onPressed: () => unawaited(_load()),
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Retry'),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -705,11 +921,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Widget _buildMissingView(BuildContext context) {
     final theme = Theme.of(context);
+    final palette = AppPalette.of(context);
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
         child: Container(
           constraints: const BoxConstraints(maxWidth: 540),
+          decoration: BoxDecoration(
+            color: palette.card,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: palette.border),
+          ),
           padding: const EdgeInsets.all(28),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -717,13 +939,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
               Container(
                 padding: const EdgeInsets.all(20),
                 decoration: BoxDecoration(
-                  color: theme.colorScheme.primary.withValues(alpha: 0.12),
+                  gradient: LinearGradient(
+                    colors: [palette.heroStart, palette.heroEnd],
+                  ),
                   shape: BoxShape.circle,
+                  border: Border.all(color: palette.heroBorder),
                 ),
                 child: Icon(
-                  Icons.cloud_download_outlined,
-                  size: 54,
-                  color: theme.colorScheme.primary,
+                  Icons.terminal_rounded,
+                  size: 44,
+                  color: palette.accent,
                 ),
               ),
               const SizedBox(height: 20),
@@ -731,13 +956,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
               const SizedBox(height: 10),
               Text(
                 'WiFi Usage reads your local traffic history from vnStat.\n\n'
-                'It looks like vnStat is not installed. The one-click setup '
-                'installs it into your home directory (no administrator '
-                'password needed) and starts its background service.',
+                    'The one-click setup installs vnStat into ~/.local/bin '
+                    '(no root password needed) and enables its user service.',
                 textAlign: TextAlign.center,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
+                style: theme.textTheme.bodyMedium
+                    ?.copyWith(color: palette.mutedText),
               ),
               const SizedBox(height: 24),
               _InstallButton(onPressed: _installDependencies),
@@ -747,13 +970,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   width: double.infinity,
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
-                    color: theme.colorScheme.errorContainer,
+                    color: palette.negative.withValues(alpha: 0.1),
                     borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: palette.negative.withValues(alpha: 0.35),
+                    ),
                   ),
                   child: Text(
                     _installError!,
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onErrorContainer,
+                      color: palette.negative,
+                      fontFamily: 'monospace',
                     ),
                   ),
                 ),
@@ -772,10 +999,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Widget _buildInstallProgress(BuildContext context) {
     final theme = Theme.of(context);
+    final palette = AppPalette.of(context);
     return Center(
       child: Container(
         constraints: const BoxConstraints(maxWidth: 580),
         margin: const EdgeInsets.all(24),
+        decoration: BoxDecoration(
+          color: palette.card,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: palette.border),
+        ),
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -784,13 +1017,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
             Row(
               children: [
                 const SizedBox(
-                  width: 24,
-                  height: 24,
-                  child: CircularProgressIndicator(strokeWidth: 2.5),
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2.4),
                 ),
                 const SizedBox(width: 14),
-                Text('Installing dependencies…',
-                    style: theme.textTheme.titleMedium),
+                Text(
+                  'Installing vnStat…',
+                  style: theme.textTheme.titleMedium,
+                ),
               ],
             ),
             const SizedBox(height: 18),
@@ -799,8 +1034,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
               height: 230,
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: theme.colorScheme.onSurface.withValues(alpha: 0.06),
+                color: palette.chipTrack,
                 borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: palette.border),
               ),
               child: Scrollbar(
                 controller: _logScrollController,
@@ -821,196 +1057,84 @@ class _DashboardScreenState extends State<DashboardScreen> {
       ),
     );
   }
+}
 
-  Widget _buildNetworkCard(ThemeData theme) {
-    final localIp =
-        _localInterfaces.isEmpty ? '—' : _localInterfaces.first.address;
-    final publicIp = _publicInfo?.ip ?? '—';
-    final place = _publicInfo?.place ?? '';
-    final isp = _publicInfo?.isp ?? '';
+class _PillTabGroup<T> extends StatelessWidget {
+  const _PillTabGroup({
+    required this.items,
+    required this.selected,
+    required this.labelOf,
+    required this.onSelected,
+  });
 
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.lan_outlined,
-                    size: 20, color: theme.colorScheme.primary),
-                const SizedBox(width: 10),
-                Expanded(
-                    child: Text('Network', style: theme.textTheme.titleMedium)),
-                if (_networkLoading)
-                  const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                Expanded(child: _MiniStat(label: 'Local IP', value: localIp)),
-                const SizedBox(width: 12),
-                Expanded(child: _MiniStat(label: 'Public IP', value: publicIp)),
-              ],
-            ),
-            const SizedBox(height: 10),
-            if (place.isNotEmpty || isp.isNotEmpty)
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(Icons.location_on_outlined,
-                      size: 16, color: theme.colorScheme.onSurfaceVariant),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      [
-                        if (place.isNotEmpty) place,
-                        if (isp.isNotEmpty) isp,
-                      ].join(' · '),
-                      style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant),
-                    ),
-                  ),
-                ],
-              )
-            else if (!_networkLoading)
-              Text(
-                'Location unavailable',
-                style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant),
-              ),
-            const Divider(height: 26),
-            _buildSpeedSection(theme),
-            const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                onPressed: _speedRunning ? null : _runSpeedTest,
-                icon: const Icon(Icons.speed_rounded),
-                label: Text(_speedResult == null
-                    ? 'Run speed test'
-                    : 'Test again'),
-              ),
-            ),
-            if (_speedError != null) ...[
-              const SizedBox(height: 10),
-              Text(
-                _speedError!,
-                style: theme.textTheme.bodySmall
-                    ?.copyWith(color: theme.colorScheme.error),
-              ),
-            ],
-          ],
-        ),
+  final List<T> items;
+  final T selected;
+  final String Function(T item) labelOf;
+  final ValueChanged<T> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: palette.chipTrack,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: palette.border),
       ),
-    );
-  }
-
-  Widget _buildSpeedSection(ThemeData theme) {
-    if (_speedRunning) {
-      return Row(
+      child: Wrap(
+        spacing: 2,
+        runSpacing: 2,
         children: [
-          const SizedBox(
-            width: 20,
-            height: 20,
-            child: CircularProgressIndicator(strokeWidth: 2.2),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Text(
-              _speedStatus.isEmpty ? 'Preparing…' : _speedStatus,
-              style: theme.textTheme.bodyMedium,
+          for (final item in items)
+            _PillTab(
+              label: labelOf(item),
+              selected: item == selected,
+              onTap: () => onSelected(item),
             ),
-          ),
         ],
-      );
-    }
-
-    final result = _speedResult;
-    if (result == null) return const SizedBox.shrink();
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: _MiniStat(
-                label: 'Download',
-                value: formatMbps(result.downloadMbps),
-                accent: theme.colorScheme.primary,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _MiniStat(
-                label: 'Upload',
-                value: formatMbps(result.uploadMbps),
-                accent: theme.colorScheme.tertiary,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _MiniStat(
-                label: 'Latency',
-                value: '${result.latencyMs} ms',
-                accent: theme.colorScheme.secondary,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        Text(
-          'Measured ${formatClock(result.measuredAt)}',
-          style: theme.textTheme.bodySmall
-              ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-        ),
-      ],
+      ),
     );
   }
 }
 
-class _MiniStat extends StatelessWidget {
-  const _MiniStat({required this.label, required this.value, this.accent});
+class _PillTab extends StatelessWidget {
+  const _PillTab({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
 
   final String label;
-  final String value;
-  final Color? accent;
+  final bool selected;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final color = accent ?? theme.colorScheme.primary;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
+    final palette = AppPalette.of(context);
+    return Material(
+      color: selected ? palette.cardElevated : Colors.transparent,
+      borderRadius: BorderRadius.circular(7),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(7),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: selected
+              ? BoxDecoration(
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(color: palette.borderBright),
+          )
+              : null,
+          child: Text(
             label,
-            style: theme.textTheme.labelSmall
-                ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-          ),
-          const SizedBox(height: 4),
-          FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: Alignment.centerLeft,
-            child: Text(
-              value,
-              style: theme.textTheme.titleSmall
-                  ?.copyWith(fontWeight: FontWeight.w600),
+            style: Theme.of(context).textTheme.labelMedium?.copyWith(
+              fontFamily: 'monospace',
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: selected ? palette.accent : palette.mutedText,
             ),
           ),
-        ],
+        ),
       ),
     );
   }
@@ -1023,36 +1147,32 @@ class _InstallButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final palette = AppPalette.of(context);
     return Container(
       width: double.infinity,
-      height: 54,
+      height: 52,
       decoration: BoxDecoration(
-        gradient: LinearGradient(colors: [scheme.primary, scheme.tertiary]),
-        borderRadius: BorderRadius.circular(14),
-        boxShadow: [
-          BoxShadow(
-            color: scheme.primary.withValues(alpha: 0.35),
-            blurRadius: 18,
-            offset: const Offset(0, 6),
-          ),
-        ],
+        gradient: LinearGradient(
+          colors: [palette.heroStart, palette.heroEnd],
+        ),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: palette.heroBorder),
       ),
       child: Material(
         color: Colors.transparent,
         child: InkWell(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(12),
           onTap: onPressed,
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(Icons.download_rounded, color: scheme.onPrimary),
+              Icon(Icons.download_rounded, color: palette.accent),
               const SizedBox(width: 10),
-              Text(
-                'Install dependencies',
+              const Text(
+                'Install vnStat',
                 style: TextStyle(
-                  color: scheme.onPrimary,
-                  fontSize: 16,
+                  color: Colors.white,
+                  fontSize: 15,
                   fontWeight: FontWeight.w600,
                 ),
               ),
