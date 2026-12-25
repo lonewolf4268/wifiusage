@@ -268,6 +268,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
+  Future<void> _toggleTheme(bool isCurrentlyDark) async {
+    final nextMode = isCurrentlyDark ? 'light' : 'dark';
+    final updated = _settings.copyWith(themeMode: nextMode);
+    setState(() => _settings = updated);
+    widget.onSettingsChanged?.call(updated);
+    await widget.settingsService.save(updated);
+  }
+
   Future<void> _openSettings() async {
     final interfaces = await VnstatService.availableInterfaces();
     if (!mounted) return;
@@ -327,6 +335,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildHeader(ThemeData theme, AppPalette palette, VnstatData? data) {
+    final isDark = theme.brightness == Brightness.dark;
     final activeIface = data?.interfaceName.isNotEmpty == true
         ? data!.interfaceName
         : (_settings.interfaceName ?? 'auto');
@@ -415,6 +424,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ),
               ],
             ),
+          ),
+          IconButton(
+            icon: Icon(
+              isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
+              color: isDark ? palette.warning : palette.accent,
+            ),
+            tooltip: isDark ? 'Switch to light theme' : 'Switch to dark theme',
+            onPressed: () => unawaited(_toggleTheme(isDark)),
           ),
           IconButton(
             icon: Icon(Icons.tune_rounded, color: palette.mutedText),
