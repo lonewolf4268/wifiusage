@@ -7,17 +7,31 @@ class AppSettings {
   const AppSettings({
     this.monthlyCapBytes,
     this.warnPercent = 80,
+    this.billingCycleDay = 1,
+    this.capAlertsEnabled = true,
+    this.lastWarnCycleKey,
+    this.lastCapCycleKey,
     this.startInTray = false,
     this.closeToTray = true,
     this.themeMode = 'dark',
     this.interfaceName,
   });
 
-  /// Monthly allowance in bytes, or null when no cap is configured.
+  /// Monthly/cycle allowance in bytes, or null when no cap is configured.
   final int? monthlyCapBytes;
 
-  /// Percentage of the cap at which the warning turns amber/red.
+  /// Percentage of the cap at which the warning turns amber/red and fires alert.
   final int warnPercent;
+
+  /// Day of month (1..28) when the data plan resets.
+  final int billingCycleDay;
+
+  /// Whether to trigger desktop notifications on cap thresholds.
+  final bool capAlertsEnabled;
+
+  /// Cycle keys for which warning/limit desktop alerts have already fired.
+  final String? lastWarnCycleKey;
+  final String? lastCapCycleKey;
 
   final bool startInTray;
   final bool closeToTray;
@@ -26,7 +40,6 @@ class AppSettings {
   final String themeMode;
 
   /// Optional network interface override (e.g. 'wlp1s0', 'wlan0').
-  /// When null, the active wireless/default interface is auto-detected.
   final String? interfaceName;
 
   static const defaultWarnPercent = 80;
@@ -40,6 +53,10 @@ class AppSettings {
   AppSettings copyWith({
     Object? monthlyCapBytes = _unset,
     int? warnPercent,
+    int? billingCycleDay,
+    bool? capAlertsEnabled,
+    Object? lastWarnCycleKey = _unset,
+    Object? lastCapCycleKey = _unset,
     bool? startInTray,
     bool? closeToTray,
     String? themeMode,
@@ -50,6 +67,14 @@ class AppSettings {
           ? this.monthlyCapBytes
           : monthlyCapBytes as int?,
       warnPercent: warnPercent ?? this.warnPercent,
+      billingCycleDay: (billingCycleDay ?? this.billingCycleDay).clamp(1, 28),
+      capAlertsEnabled: capAlertsEnabled ?? this.capAlertsEnabled,
+      lastWarnCycleKey: identical(lastWarnCycleKey, _unset)
+          ? this.lastWarnCycleKey
+          : lastWarnCycleKey as String?,
+      lastCapCycleKey: identical(lastCapCycleKey, _unset)
+          ? this.lastCapCycleKey
+          : lastCapCycleKey as String?,
       startInTray: startInTray ?? this.startInTray,
       closeToTray: closeToTray ?? this.closeToTray,
       themeMode: themeMode ?? this.themeMode,
@@ -62,6 +87,10 @@ class AppSettings {
   Map<String, dynamic> toJson() => {
     'monthlyCapBytes': monthlyCapBytes,
     'warnPercent': warnPercent,
+    'billingCycleDay': billingCycleDay,
+    'capAlertsEnabled': capAlertsEnabled,
+    'lastWarnCycleKey': lastWarnCycleKey,
+    'lastCapCycleKey': lastCapCycleKey,
     'startInTray': startInTray,
     'closeToTray': closeToTray,
     'themeMode': themeMode,
@@ -69,18 +98,21 @@ class AppSettings {
   };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
-    final rawIface = json['interfaceName'];
-    final iface = rawIface is String && rawIface.trim().isNotEmpty
-        ? rawIface.trim()
-        : null;
+    String? cleanStr(Object? raw) =>
+        raw is String && raw.trim().isNotEmpty ? raw.trim() : null;
+
     return AppSettings(
       monthlyCapBytes: _readInt(json['monthlyCapBytes']),
       warnPercent:
       (_readInt(json['warnPercent']) ?? defaultWarnPercent).clamp(50, 100),
+      billingCycleDay: (_readInt(json['billingCycleDay']) ?? 1).clamp(1, 28),
+      capAlertsEnabled: json['capAlertsEnabled'] != false,
+      lastWarnCycleKey: cleanStr(json['lastWarnCycleKey']),
+      lastCapCycleKey: cleanStr(json['lastCapCycleKey']),
       startInTray: json['startInTray'] == true,
       closeToTray: json['closeToTray'] != false,
       themeMode: normalizeThemeMode(json['themeMode']),
-      interfaceName: iface,
+      interfaceName: cleanStr(json['interfaceName']),
     );
   }
 
@@ -93,7 +125,6 @@ class AppSettings {
 class SettingsService {
   SettingsService({this.filePath});
 
-  /// Overrides the storage location (mainly for tests).
   final String? filePath;
 
   File get _file {

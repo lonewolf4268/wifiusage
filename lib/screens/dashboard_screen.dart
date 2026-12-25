@@ -5,12 +5,19 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/network_info.dart';
 import '../models/vnstat_models.dart';
+import '../models/wifi_link_info.dart';
 import '../services/dependency_service.dart';
+import '../services/export_service.dart';
 import '../services/network_service.dart';
+import '../services/notification_service.dart';
 import '../services/settings_service.dart';
+import '../services/speed_history_service.dart';
 import '../services/vnstat_service.dart';
+import '../services/wifi_info_service.dart';
 import '../utils/app_palette.dart';
 import '../utils/formatters.dart';
+import '../widgets/activity_insights_panel.dart';
+import '../widgets/dual_oscilloscope.dart';
 import '../widgets/hero_telemetry_banner.dart';
 import '../widgets/network_card.dart';
 import '../widgets/panel.dart';
@@ -42,6 +49,10 @@ class DashboardScreen extends StatefulWidget {
     this.trayAvailable = false,
     this.dependencyService,
     this.networkService,
+    this.wifiInfoService,
+    this.notificationService,
+    this.speedHistoryService,
+    this.exportService,
   });
 
   final VnstatService? service;
@@ -52,6 +63,10 @@ class DashboardScreen extends StatefulWidget {
   final bool trayAvailable;
   final DependencyService? dependencyService;
   final NetworkService? networkService;
+  final WifiInfoService? wifiInfoService;
+  final NotificationService? notificationService;
+  final SpeedHistoryService? speedHistoryService;
+  final ExportService? exportService;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -59,6 +74,7 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen> {
   static const _tabular = [FontFeature.tabularFigures()];
+  static const _maxOscilloscopeSamples = 30; // 60 seconds at 2s intervals
 
   AppSettings _settings = const AppSettings();
 
@@ -76,20 +92,29 @@ class _DashboardScreenState extends State<DashboardScreen> {
   List<({String name, String address})> _localInterfaces = const [];
   PublicNetworkInfo? _publicInfo;
   bool _networkLoading = true;
+  WifiLinkInfo? _wifiLink;
 
   bool _speedRunning = false;
   String _speedStatus = '';
   SpeedTestResult? _speedResult;
   String? _speedError;
+  List<SpeedTestResult> _speedHistory = const [];
   void Function()? _cancelSpeedTest;
+
+  bool _exporting = false;
 
   double _downRate = 0;
   double _upRate = 0;
+  double _peakDownRate = 0;
+  double _peakUpRate = 0;
+  final List<double> _downHistory = [];
+  final List<double> _upHistory = [];
   ({int rx, int tx})? _lastTotals;
   DateTime? _lastSampleTime;
 
   Timer? _refreshTimer;
   Timer? _liveTimer;
+  Timer? _wifiTimer;
 
   VnstatService get _activeService =>
       widget.service ?? VnstatService(interface: _settings.interfaceName);
@@ -100,12 +125,27 @@ class _DashboardScreenState extends State<DashboardScreen> {
   NetworkService get _networkService =>
       widget.networkService ?? const NetworkService();
 
+  WifiInfoService get _wifiInfoService =>
+      widget.wifiInfoService ?? const WifiInfoService();
+
+  NotificationService get _notificationService =>
+      widget.notificationService ?? const NotificationService();
+
+  late final SpeedHistoryService _speedHistoryService =
+      widget.speedHistoryService ?? SpeedHistoryService();
+
+  ExportService get _exportService =>
+      widget.exportService ?? const ExportService();
+
   @override
   void initState() {
     super.initState();
     _settings = widget.initialSettings;
     unawaited(_bootstrap());
     unawaited(_loadNetworkInfo());
+    unawaited(_loadSpeedHistory());
+    unawaited(_loadWifiLink());
+
     _refreshTimer = Timer.periodic(
       const Duration(seconds: 30),
           (_) {
@@ -122,12 +162,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
         }
       },
     );
+    _wifiTimer = Timer.periodic(
+      const Duration(seconds: 6),
+          (_) => unawaited(_loadWifiLink()),
+    );
   }
 
   @override
   void dispose() {
     _refreshTimer?.cancel();
     _liveTimer?.cancel();
+    _wifiTimer?.cancel();
     _cancelSpeedTest?.call();
     _logScrollController.dispose();
     super.dispose();
@@ -139,7 +184,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if (!mounted) return;
     setState(() => _dependenciesMissing = !status.installed);
     if (!status.installed) return;
-    await Future.wait([_load(), _sampleLive()]);
+    await Future.wait([_load(), _sampleLive(), _loadWifiLink()]);
   }
 
   Future<void> _installDependencies() async {
@@ -185,9 +230,47 @@ class _DashboardScreenState extends State<DashboardScreen> {
         _data = data;
         _error = null;
       });
+      await _checkCapAlerts(data);
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = e.toString());
+    }
+  }
+
+  Future<void> _checkCapAlerts(VnstatData data) async {
+    if (!_settings.capAlertsEnabled) return;
+    final cap = _settings.monthlyCapBytes;
+    if (cap == null || cap <= 0) return;
+
+    final cycle = BillingCycle.forDate(DateTime.now(), _settings.billingCycleDay);
+    final used = data.cycleSummary(cycle)?.total ?? 0;
+    final percent = used / cap * 100;
+
+    if (percent >= 100 && _settings.lastCapCycleKey != cycle.key) {
+      final updated = _settings.copyWith(
+        lastCapCycleKey: cycle.key,
+        lastWarnCycleKey: cycle.key,
+      );
+      setState(() => _settings = updated);
+      await widget.settingsService.save(updated);
+      widget.onSettingsChanged?.call(updated);
+      await _notificationService.notify(
+        title: 'Wi-Fi Data Cap Reached',
+        body:
+        '${formatBytes(used)} of ${formatBytes(cap)} used (${percent.toStringAsFixed(0)}%).',
+        critical: true,
+      );
+    } else if (percent >= _settings.warnPercent &&
+        _settings.lastWarnCycleKey != cycle.key) {
+      final updated = _settings.copyWith(lastWarnCycleKey: cycle.key);
+      setState(() => _settings = updated);
+      await widget.settingsService.save(updated);
+      widget.onSettingsChanged?.call(updated);
+      await _notificationService.notify(
+        title: 'Wi-Fi Data Cap Warning (${percent.toStringAsFixed(0)}%)',
+        body:
+        '${formatBytes(used)} of ${formatBytes(cap)} used with ${cycle.daysRemaining}d left in cycle.',
+      );
     }
   }
 
@@ -203,9 +286,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
         if (seconds > 0) {
           final downDelta = totals.rx - last.rx;
           final upDelta = totals.tx - last.tx;
+          final down = downDelta <= 0 ? 0.0 : downDelta / seconds;
+          final up = upDelta <= 0 ? 0.0 : upDelta / seconds;
           setState(() {
-            _downRate = downDelta <= 0 ? 0 : downDelta / seconds;
-            _upRate = upDelta <= 0 ? 0 : upDelta / seconds;
+            _downRate = down;
+            _upRate = up;
+            if (down > _peakDownRate) _peakDownRate = down;
+            if (up > _peakUpRate) _peakUpRate = up;
+            _downHistory.add(down);
+            _upHistory.add(up);
+            if (_downHistory.length > _maxOscilloscopeSamples) {
+              _downHistory.removeAt(0);
+            }
+            if (_upHistory.length > _maxOscilloscopeSamples) {
+              _upHistory.removeAt(0);
+            }
           });
           widget.onRates?.call(_downRate, _upRate);
         }
@@ -215,6 +310,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
     } catch (_) {
       // Transient sysfs/CLI sampling errors should not disrupt the HUD.
     }
+  }
+
+  Future<void> _loadWifiLink() async {
+    try {
+      final iface = _settings.interfaceName ??
+          _data?.interfaceName ??
+          await VnstatService.detectInterface();
+      final link = await _wifiInfoService.read(iface);
+      if (!mounted) return;
+      setState(() => _wifiLink = link);
+    } catch (_) {}
   }
 
   Future<void> _loadNetworkInfo() async {
@@ -235,6 +341,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
+  Future<void> _loadSpeedHistory() async {
+    final items = await _speedHistoryService.load();
+    if (!mounted) return;
+    setState(() => _speedHistory = items);
+  }
+
+  Future<void> _clearSpeedHistory() async {
+    await _speedHistoryService.clear();
+    if (!mounted) return;
+    setState(() {
+      _speedHistory = const [];
+      _speedResult = null;
+    });
+  }
+
   Future<void> _runSpeedTest() async {
     setState(() {
       _speedRunning = true;
@@ -248,9 +369,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
         },
         onRegisterCancel: (cancel) => _cancelSpeedTest = cancel,
       );
+      final updatedHistory = await _speedHistoryService.append(result);
       if (!mounted) return;
       setState(() {
         _speedResult = result;
+        _speedHistory = updatedHistory;
         _speedStatus = '';
       });
     } on SpeedTestCancelledException {
@@ -265,6 +388,35 @@ class _DashboardScreenState extends State<DashboardScreen> {
     } finally {
       _cancelSpeedTest = null;
       if (mounted) setState(() => _speedRunning = false);
+    }
+  }
+
+  Future<void> _exportReport({required bool asJson}) async {
+    final data = _data;
+    if (data == null || _exporting) return;
+    setState(() => _exporting = true);
+    try {
+      final file = asJson
+          ? await _exportService.exportJson(data)
+          : await _exportService.exportCsv(data);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Exported to ${file.path}'),
+            duration: const Duration(seconds: 4),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text('Export failed: $e')),
+        );
+    } finally {
+      if (mounted) setState(() => _exporting = false);
     }
   }
 
@@ -298,6 +450,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
         _lastSampleTime = null;
         _downRate = 0;
         _upRate = 0;
+        _peakDownRate = 0;
+        _peakUpRate = 0;
+        _downHistory.clear();
+        _upHistory.clear();
+        _wifiLink = null;
         _data = null;
         _error = null;
       }
@@ -306,6 +463,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     widget.onSettingsChanged?.call(updated);
     if (interfaceChanged) {
       unawaited(_bootstrap());
+    } else if (_data != null) {
+      unawaited(_checkCapAlerts(_data!));
     }
   }
 
@@ -316,7 +475,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final data = _data;
     final now = DateTime.now();
     final today = data?.entryForDay(now);
-    final month = data?.entryForMonth(now.year, now.month);
 
     return Scaffold(
       backgroundColor: palette.page,
@@ -327,7 +485,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           children: [
             _buildHeader(theme, palette, data),
             Divider(height: 1, color: palette.border),
-            Expanded(child: _buildBody(context, data, today, month)),
+            Expanded(child: _buildBody(context, data, today, now)),
           ],
         ),
       ),
@@ -454,7 +612,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       BuildContext context,
       VnstatData? data,
       TrafficEntry? today,
-      TrafficEntry? month,
+      DateTime now,
       ) {
     if (_installing) return _buildInstallProgress(context);
     if (data == null && _dependenciesMissing) return _buildMissingView(context);
@@ -465,11 +623,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
     final theme = Theme.of(context);
     final palette = AppPalette.of(context);
-    final now = DateTime.now();
 
-    final daysOfThisMonth = data.days
-        .where((e) => e.date.year == now.year && e.date.month == now.month)
-        .toList(growable: false);
+    final cycle = BillingCycle.forDate(now, _settings.billingCycleDay);
+    final cycleEntry = data.cycleSummary(cycle);
+    final prevCycleEntry = data.cycleSummary(cycle.previous);
+    final cycleDays = data.daysInCycle(cycle);
+
     final months = data.months.reversed.toList(growable: false);
     final recentMonths = data.months.length <= 12
         ? data.months
@@ -488,7 +647,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         chartLabelBuilder =
             (entry) => '${entry.date.hour.toString().padLeft(2, '0')}:00';
       case ChartRange.daily:
-        chartEntries = daysOfThisMonth;
+        chartEntries = cycleDays;
         chartTooltipBuilder = (entry) => formatShortDate(entry.date);
       case ChartRange.monthly:
         chartEntries = recentMonths;
@@ -503,18 +662,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
         chartTooltipBuilder = (entry) => formatIsoDate(entry.date);
     }
 
-    final previousMonth = data.months.length >= 2
-        ? data.months[data.months.length - 2]
-        : null;
-    final monthTotal = month?.total ?? 0;
-    final monthDelta = (previousMonth == null || previousMonth.total <= 0)
+    final cycleTotal = cycleEntry?.total ?? 0;
+    final cycleDelta = (prevCycleEntry == null || prevCycleEntry.total <= 0)
         ? null
-        : (monthTotal - previousMonth.total) / previousMonth.total * 100;
+        : (cycleTotal - prevCycleEntry.total) / prevCycleEntry.total * 100;
 
-    final trackedDaysCount = math.max(1, daysOfThisMonth.length);
-    final dailyAverage = monthTotal / trackedDaysCount;
-    final daysInMonth = DateTime(now.year, now.month + 1, 0).day;
-    final projectedMonthTotal = (dailyAverage * daysInMonth).round();
+    final trackedDaysCount = math.max(1, cycleDays.length);
+    final dailyAverage = cycleTotal / trackedDaysCount;
+    final projectedTotal = (dailyAverage * cycle.totalDays).round();
 
     final cap = _settings.monthlyCapBytes;
     final hasCap = cap != null && cap > 0;
@@ -526,12 +681,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
         children: [
           HeroTelemetryBanner(
             data: data,
-            month: month,
-            previousMonth: previousMonth,
-            monthDelta: monthDelta,
+            cycle: cycle,
+            cycleEntry: cycleEntry,
+            previousEntry: prevCycleEntry,
+            cycleDelta: cycleDelta,
             downRate: _downRate,
             upRate: _upRate,
-            projectedMonthTotal: projectedMonthTotal,
+            projectedTotal: projectedTotal,
+            wifiLink: _wifiLink,
           ),
           const SizedBox(height: 14),
           LayoutBuilder(
@@ -576,6 +733,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   details: '↑ ${formatRate(_upRate)} upload',
                   icon: Icons.bolt_rounded,
                   accent: palette.total,
+                  footer: DualOscilloscope(
+                    downSamples: _downHistory,
+                    upSamples: _upHistory,
+                    peakDown: _peakDownRate,
+                    peakUp: _peakUpRate,
+                    height: 46,
+                  ),
                 ),
                 StatCard(
                   label: 'Daily Average',
@@ -615,15 +779,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
           const SizedBox(height: 14),
           LayoutBuilder(
             builder: (context, constraints) {
-              final chartPanel = _buildChartPanel(
-                palette,
-                chartEntries,
-                chartLabelBuilder,
-                chartTooltipBuilder,
-              );
-              final side = <Widget>[
+              final leftColumn = <Widget>[
+                _buildChartPanel(
+                  palette,
+                  chartEntries,
+                  chartLabelBuilder,
+                  chartTooltipBuilder,
+                ),
+                const SizedBox(height: 14),
+                ActivityInsightsPanel(
+                  data: data,
+                  exporting: _exporting,
+                  onExportCsv: () => unawaited(_exportReport(asJson: false)),
+                  onExportJson: () => unawaited(_exportReport(asJson: true)),
+                ),
+              ];
+
+              final rightColumn = <Widget>[
                 if (hasCap) ...[
-                  _buildCapCard(theme, palette, month),
+                  _buildCapCard(theme, palette, cycle, cycleEntry),
                   const SizedBox(height: 14),
                 ],
                 NetworkCard(
@@ -634,9 +808,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   speedStatus: _speedStatus,
                   speedResult: _speedResult,
                   speedError: _speedError,
+                  wifiLink: _wifiLink,
+                  speedHistory: _speedHistory,
                   onRunSpeedTest: () => unawaited(_runSpeedTest()),
                   onCancelSpeedTest: () => _cancelSpeedTest?.call(),
-                  onRefreshNetwork: () => unawaited(_loadNetworkInfo()),
+                  onRefreshNetwork: () => unawaited(
+                    Future.wait([_loadNetworkInfo(), _loadWifiLink()]),
+                  ),
+                  onClearSpeedHistory: () => unawaited(_clearSpeedHistory()),
                 ),
                 const SizedBox(height: 14),
                 _buildHistoryPanel(theme, palette, months),
@@ -646,14 +825,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 return Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(flex: 5, child: chartPanel),
+                    Expanded(
+                      flex: 5,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: leftColumn,
+                      ),
+                    ),
                     const SizedBox(width: 14),
                     Expanded(
                       flex: 4,
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: side,
+                        children: rightColumn,
                       ),
                     ),
                   ],
@@ -662,9 +848,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  chartPanel,
+                  ...leftColumn,
                   const SizedBox(height: 14),
-                  ...side,
+                  ...rightColumn,
                 ],
               );
             },
@@ -734,12 +920,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget _buildCapCard(
       ThemeData theme,
       AppPalette palette,
-      TrafficEntry? month,
+      BillingCycle cycle,
+      TrafficEntry? cycleEntry,
       ) {
     final cap = _settings.monthlyCapBytes!;
-    final used = month?.total ?? 0;
+    final used = cycleEntry?.total ?? 0;
     final ratio = (used / cap).clamp(0.0, 1.0);
     final percent = used / cap * 100;
+    final remaining = cap - used;
+    final safeDailyBytes =
+    remaining > 0 ? (remaining / cycle.daysRemaining).round() : 0;
 
     final Color color;
     final String status;
@@ -755,8 +945,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
 
     return Panel(
-      title: 'Monthly Cap',
-      subtitle: '$status · ${percent.toStringAsFixed(1)}% used',
+      title: cycle.isCalendarMonth ? 'Monthly Cap' : 'Cycle Cap',
+      subtitle: '$status · ${percent.toStringAsFixed(1)}% · ${cycle.daysRemaining}d left',
       accent: color,
       trailing: Text(
         '${formatBytes(used)}\n/ ${formatBytes(cap)}',
@@ -780,16 +970,31 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ),
           ),
           const SizedBox(height: 10),
-          Text(
-            used >= cap
-                ? 'Exceeded by ${formatBytes(used - cap)}'
-                : '${formatBytes(cap - used)} remaining this month',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: color,
-              fontFamily: 'monospace',
-              fontWeight: FontWeight.w600,
-              fontFeatures: _tabular,
-            ),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  used >= cap
+                      ? 'Exceeded by ${formatBytes(used - cap)}'
+                      : '${formatBytes(remaining)} left',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: color,
+                    fontFamily: 'monospace',
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: _tabular,
+                  ),
+                ),
+              ),
+              if (remaining > 0)
+                Text(
+                  '${formatBytes(safeDailyBytes)}/day budget',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: palette.mutedText,
+                    fontFamily: 'monospace',
+                    fontFeatures: _tabular,
+                  ),
+                ),
+            ],
           ),
         ],
       ),

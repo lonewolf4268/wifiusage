@@ -2,10 +2,13 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../models/network_info.dart';
+import '../models/wifi_link_info.dart';
 import '../services/network_service.dart';
+import '../services/speed_history_service.dart';
 import '../utils/app_palette.dart';
 import '../utils/formatters.dart';
 import 'panel.dart';
+import 'sparkline.dart';
 
 class NetworkCard extends StatelessWidget {
   const NetworkCard({
@@ -20,6 +23,9 @@ class NetworkCard extends StatelessWidget {
     required this.onRunSpeedTest,
     required this.onCancelSpeedTest,
     required this.onRefreshNetwork,
+    this.wifiLink,
+    this.speedHistory = const [],
+    this.onClearSpeedHistory,
   });
 
   final List<({String name, String address})> localInterfaces;
@@ -32,6 +38,9 @@ class NetworkCard extends StatelessWidget {
   final VoidCallback onRunSpeedTest;
   final VoidCallback onCancelSpeedTest;
   final VoidCallback onRefreshNetwork;
+  final WifiLinkInfo? wifiLink;
+  final List<SpeedTestResult> speedHistory;
+  final VoidCallback? onClearSpeedHistory;
 
   void _copyIp(BuildContext context, String label, String value) {
     if (value == '—' || value.isEmpty) return;
@@ -53,9 +62,8 @@ class NetworkCard extends StatelessWidget {
 
     final primaryLocal = localInterfaces.isEmpty ? null : localInterfaces.first;
     final localIp = primaryLocal?.address ?? '—';
-    final localLabel = primaryLocal == null
-        ? 'Local IP'
-        : 'Local (${primaryLocal.name})';
+    final localLabel =
+    primaryLocal == null ? 'Local IP' : 'Local (${primaryLocal.name})';
     final publicIp =
     (publicInfo == null || publicInfo!.ip.isEmpty) ? '—' : publicInfo!.ip;
     final place = publicInfo?.place ?? '';
@@ -85,6 +93,10 @@ class NetworkCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (wifiLink != null && wifiLink!.connected) ...[
+            _WifiSignalStrip(link: wifiLink!),
+            const SizedBox(height: 10),
+          ],
           Row(
             children: [
               Expanded(
@@ -110,7 +122,7 @@ class NetworkCard extends StatelessWidget {
               ),
             ],
           ),
-          if (speedRunning || speedResult != null) ...[
+          if (speedRunning || speedResult != null || speedHistory.isNotEmpty) ...[
             const SizedBox(height: 14),
             _buildSpeedSection(theme, palette),
           ],
@@ -122,7 +134,9 @@ class NetworkCard extends StatelessWidget {
                   onPressed: speedRunning ? null : onRunSpeedTest,
                   icon: const Icon(Icons.speed_rounded, size: 18),
                   label: Text(
-                    speedResult == null ? 'Run speed test' : 'Test again',
+                    speedResult == null && speedHistory.isEmpty
+                        ? 'Run speed test'
+                        : 'Test again',
                   ),
                 ),
               ),
@@ -191,7 +205,15 @@ class NetworkCard extends StatelessWidget {
       );
     }
 
-    final result = speedResult!;
+    final latest =
+        speedResult ?? (speedHistory.isEmpty ? null : speedHistory.last);
+    if (latest == null) return const SizedBox.shrink();
+
+    final baseline = SpeedHistoryService.computeBaseline(speedHistory);
+    final deltaPct = baseline?.downloadDeltaPercent(latest.downloadMbps);
+    final downSeries =
+    speedHistory.map((e) => e.downloadMbps).toList(growable: false);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -200,7 +222,7 @@ class NetworkCard extends StatelessWidget {
             Expanded(
               child: _MiniStat(
                 label: 'Download',
-                value: formatMbps(result.downloadMbps),
+                value: formatMbps(latest.downloadMbps),
                 accent: palette.download,
               ),
             ),
@@ -208,7 +230,7 @@ class NetworkCard extends StatelessWidget {
             Expanded(
               child: _MiniStat(
                 label: 'Upload',
-                value: formatMbps(result.uploadMbps),
+                value: formatMbps(latest.uploadMbps),
                 accent: palette.upload,
               ),
             ),
@@ -216,22 +238,188 @@ class NetworkCard extends StatelessWidget {
             Expanded(
               child: _MiniStat(
                 label: 'Ping',
-                value: '${result.latencyMs} ms',
+                value: '${latest.latencyMs} ms',
                 accent: palette.total,
               ),
             ),
           ],
         ),
-        const SizedBox(height: 7),
-        Text(
-          'Measured at ${formatClock(result.measuredAt)} via Cloudflare',
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: palette.mutedText,
-            fontFamily: 'monospace',
-            fontSize: 11,
-          ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Tested ${formatIsoDate(latest.measuredAt)} ${formatClock(latest.measuredAt)}',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: palette.mutedText,
+                  fontFamily: 'monospace',
+                  fontSize: 11,
+                ),
+              ),
+            ),
+            if (deltaPct != null)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: (deltaPct >= 0 ? palette.positive : palette.warning)
+                      .withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  '${deltaPct >= 0 ? '+' : ''}${deltaPct.toStringAsFixed(0)}% vs avg',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: deltaPct >= 0 ? palette.positive : palette.warning,
+                    fontFamily: 'monospace',
+                    fontWeight: FontWeight.w700,
+                    fontSize: 10.5,
+                  ),
+                ),
+              ),
+          ],
         ),
+        if (downSeries.length >= 2 && baseline != null) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+            decoration: BoxDecoration(
+              color: palette.chipTrack,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: palette.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'HISTORY (${baseline.count}) · AVG ${formatMbps(baseline.avgDownloadMbps)}',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: palette.mutedText,
+                          fontFamily: 'monospace',
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    if (onClearSpeedHistory != null)
+                      InkWell(
+                        onTap: onClearSpeedHistory,
+                        borderRadius: BorderRadius.circular(4),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          child: Text(
+                            'Clear',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: palette.mutedText,
+                              fontFamily: 'monospace',
+                              fontSize: 10,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Sparkline(
+                  values: downSeries,
+                  color: palette.download,
+                  height: 28,
+                ),
+              ],
+            ),
+          ),
+        ],
       ],
+    );
+  }
+}
+
+class _WifiSignalStrip extends StatelessWidget {
+  const _WifiSignalStrip({required this.link});
+
+  final WifiLinkInfo link;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final palette = AppPalette.of(context);
+    final pct = link.effectivePercent;
+    final ratio = pct == null ? 0.6 : (pct / 100).clamp(0.0, 1.0);
+    final signalColor = pct == null
+        ? palette.accent
+        : pct >= 60
+        ? palette.positive
+        : pct >= 35
+        ? palette.warning
+        : palette.negative;
+
+    final meta = [
+      if (link.signalDbm != null) '${link.signalDbm} dBm',
+      if (pct != null) '$pct%',
+      if (link.bandLabel != null) link.bandLabel!,
+      if (link.linkRateMbps != null) '${link.linkRateMbps!.round()} Mbps',
+    ].join(' · ');
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      decoration: BoxDecoration(
+        color: palette.chipTrack,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: palette.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.wifi_rounded, size: 15, color: signalColor),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  link.ssid ?? link.interfaceName,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    fontFamily: 'monospace',
+                    fontWeight: FontWeight.w700,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                link.qualityLabel.toUpperCase(),
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: signalColor,
+                  fontFamily: 'monospace',
+                  fontWeight: FontWeight.w700,
+                  fontSize: 10,
+                ),
+              ),
+            ],
+          ),
+          if (meta.isNotEmpty) ...[
+            const SizedBox(height: 5),
+            Text(
+              meta,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: palette.mutedText,
+                fontFamily: 'monospace',
+                fontSize: 11,
+              ),
+            ),
+          ],
+          const SizedBox(height: 6),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: LinearProgressIndicator(
+              value: ratio,
+              minHeight: 4,
+              color: signalColor,
+              backgroundColor: palette.border,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

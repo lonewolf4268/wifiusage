@@ -1,31 +1,36 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../models/vnstat_models.dart';
+import '../models/wifi_link_info.dart';
 import '../utils/app_palette.dart';
 import '../utils/formatters.dart';
 import 'sparkline.dart';
 
-/// Top Neo-Terminal telemetry HUD card displaying monthly total, live rates,
-/// trend sparkline, Rx/Tx ratio bar, and projected month-end pace.
+/// Top Neo-Terminal telemetry HUD card displaying active billing-cycle total,
+/// live rates, Wi-Fi link badge, trend sparkline, Rx/Tx ratio bar, and pace.
 class HeroTelemetryBanner extends StatelessWidget {
   const HeroTelemetryBanner({
     super.key,
     required this.data,
-    required this.month,
-    required this.previousMonth,
-    required this.monthDelta,
+    required this.cycle,
+    required this.cycleEntry,
+    required this.previousEntry,
+    required this.cycleDelta,
     required this.downRate,
     required this.upRate,
-    required this.projectedMonthTotal,
+    required this.projectedTotal,
+    this.wifiLink,
   });
 
   final VnstatData data;
-  final TrafficEntry? month;
-  final TrafficEntry? previousMonth;
-  final double? monthDelta;
+  final BillingCycle cycle;
+  final TrafficEntry? cycleEntry;
+  final TrafficEntry? previousEntry;
+  final double? cycleDelta;
   final double downRate;
   final double upRate;
-  final int projectedMonthTotal;
+  final int projectedTotal;
+  final WifiLinkInfo? wifiLink;
 
   static const _tabular = [FontFeature.tabularFigures()];
 
@@ -35,12 +40,19 @@ class HeroTelemetryBanner extends StatelessWidget {
     final palette = AppPalette.of(context);
     final monthlyTotals =
     data.months.map((e) => e.total.toDouble()).toList(growable: false);
-    final deltaUp = (monthDelta ?? 0) >= 0;
+    final deltaUp = (cycleDelta ?? 0) >= 0;
 
-    final rx = month?.rx ?? 0;
-    final tx = month?.tx ?? 0;
-    final total = month?.total ?? 0;
+    final rx = cycleEntry?.rx ?? 0;
+    final tx = cycleEntry?.tx ?? 0;
+    final total = cycleEntry?.total ?? 0;
     final rxRatio = total > 0 ? (rx / total).clamp(0.0, 1.0) : 0.5;
+
+    final cycleLabel = cycle.isCalendarMonth
+        ? 'THIS MONTH · ${formatMonthYear(cycle.start).toUpperCase()}'
+        : 'CYCLE · ${formatShortDate(cycle.start)} – ${formatShortDate(cycle.endInclusive)}';
+
+    final link = wifiLink;
+    final signalPct = link?.effectivePercent;
 
     return Container(
       decoration: BoxDecoration(
@@ -64,32 +76,97 @@ class HeroTelemetryBanner extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Wrap(
-            spacing: 10,
+            spacing: 8,
             runSpacing: 8,
             alignment: WrapAlignment.spaceBetween,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 5,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.08),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.14),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.14),
+                      ),
+                    ),
+                    child: Text(
+                      cycleLabel,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: Colors.white.withValues(alpha: 0.92),
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.9,
+                      ),
+                    ),
                   ),
-                ),
-                child: Text(
-                  'THIS MONTH · ${formatMonthYear(DateTime.now()).toUpperCase()}',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: Colors.white.withValues(alpha: 0.9),
-                    fontFamily: 'monospace',
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1.0,
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.06),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.12),
+                      ),
+                    ),
+                    child: Text(
+                      '${cycle.daysRemaining}d left',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: AppPalette.dark.accent,
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
                   ),
-                ),
+                  if (link != null && link.connected)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.24),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.14),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.wifi_rounded,
+                            size: 13,
+                            color: AppPalette.dark.accent,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            [
+                              link.ssid ?? link.interfaceName,
+                              if (signalPct != null) '$signalPct%',
+                              if (link.bandLabel != null) link.bandLabel!,
+                            ].join(' · '),
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: Colors.white.withValues(alpha: 0.9),
+                              fontFamily: 'monospace',
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
               ),
               Container(
                 padding: const EdgeInsets.symmetric(
@@ -150,9 +227,9 @@ class HeroTelemetryBanner extends StatelessWidget {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      'Month-end pace ~${formatBytes(projectedMonthTotal)}',
+                      '${cycle.isCalendarMonth ? 'Month-end' : 'Cycle-end'} pace ~${formatBytes(projectedTotal)}',
                       style: theme.textTheme.bodySmall?.copyWith(
-                        color: Colors.white.withValues(alpha: 0.7),
+                        color: Colors.white.withValues(alpha: 0.72),
                         fontFamily: 'monospace',
                         fontFeatures: _tabular,
                       ),
@@ -160,7 +237,7 @@ class HeroTelemetryBanner extends StatelessWidget {
                   ],
                 ),
               ),
-              if (monthDelta != null && previousMonth != null) ...[
+              if (cycleDelta != null && previousEntry != null) ...[
                 const SizedBox(width: 12),
                 Container(
                   padding: const EdgeInsets.symmetric(
@@ -181,7 +258,7 @@ class HeroTelemetryBanner extends StatelessWidget {
                     ),
                   ),
                   child: Text(
-                    '${deltaUp ? '▲' : '▼'} ${monthDelta!.abs().toStringAsFixed(1)}% vs ${formatShortMonth(previousMonth!.date)}',
+                    '${deltaUp ? '▲' : '▼'} ${cycleDelta!.abs().toStringAsFixed(1)}% vs prev',
                     style: theme.textTheme.labelMedium?.copyWith(
                       color: Colors.white,
                       fontFamily: 'monospace',
@@ -198,7 +275,7 @@ class HeroTelemetryBanner extends StatelessWidget {
             Sparkline(
               values: monthlyTotals,
               color: AppPalette.dark.accent,
-              height: 44,
+              height: 42,
             )
           else
             Text(

@@ -23,7 +23,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
   late final TextEditingController _capController;
   late bool _startInTray;
   late bool _closeToTray;
+  late bool _capAlertsEnabled;
   late int _warnPercent;
+  late int _billingCycleDay;
   late String _themeMode;
   late String? _interfaceName;
   String? _capError;
@@ -37,7 +39,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
     );
     _startInTray = widget.initialSettings.startInTray;
     _closeToTray = widget.initialSettings.closeToTray;
+    _capAlertsEnabled = widget.initialSettings.capAlertsEnabled;
     _warnPercent = widget.initialSettings.warnPercent;
+    _billingCycleDay = widget.initialSettings.billingCycleDay;
     _themeMode = widget.initialSettings.themeMode;
     _interfaceName = widget.initialSettings.interfaceName;
   }
@@ -48,6 +52,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
     super.dispose();
   }
 
+  String _ordinalDay(int day) {
+    if (day == 1) return '1st (Calendar month)';
+    if (day == 2 || day == 22) return '${day}nd of month';
+    if (day == 3 || day == 23) return '${day}rd of month';
+    if (day == 21) return '21st of month';
+    return '${day}th of month';
+  }
+
   void _save() {
     final raw = _capController.text.trim();
     int? monthlyCapBytes;
@@ -55,18 +67,31 @@ class _SettingsDialogState extends State<SettingsDialog> {
       final gib = double.tryParse(raw);
       if (gib == null || gib <= 0) {
         setState(() {
-          _capError = 'Enter a positive number in GiB, or leave blank for none.';
+          _capError =
+          'Enter a positive number in GiB, or leave blank for none.';
         });
         return;
       }
       monthlyCapBytes = (gib * 1024 * 1024 * 1024).round();
     }
 
+    final resetAlerts = monthlyCapBytes != widget.initialSettings.monthlyCapBytes ||
+        _billingCycleDay != widget.initialSettings.billingCycleDay ||
+        _warnPercent != widget.initialSettings.warnPercent;
+
     Navigator.pop(
       context,
       widget.initialSettings.copyWith(
         monthlyCapBytes: monthlyCapBytes,
         warnPercent: _warnPercent,
+        billingCycleDay: _billingCycleDay,
+        capAlertsEnabled: _capAlertsEnabled,
+        lastWarnCycleKey: resetAlerts
+            ? null
+            : widget.initialSettings.lastWarnCycleKey,
+        lastCapCycleKey: resetAlerts
+            ? null
+            : widget.initialSettings.lastCapCycleKey,
         startInTray: _startInTray,
         closeToTray: _closeToTray,
         themeMode: _themeMode,
@@ -137,11 +162,29 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 ],
                 onChanged: (value) => setState(() => _interfaceName = value),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 14),
+              DropdownButtonFormField<int>(
+                initialValue: _billingCycleDay,
+                decoration: const InputDecoration(
+                  labelText: 'Billing cycle reset day',
+                  border: OutlineInputBorder(),
+                ),
+                items: [
+                  for (var day = 1; day <= 28; day++)
+                    DropdownMenuItem<int>(
+                      value: day,
+                      child: Text(_ordinalDay(day)),
+                    ),
+                ],
+                onChanged: (value) {
+                  if (value != null) setState(() => _billingCycleDay = value);
+                },
+              ),
+              const SizedBox(height: 14),
               TextField(
                 controller: _capController,
                 decoration: InputDecoration(
-                  labelText: 'Monthly data cap',
+                  labelText: 'Cycle data cap',
                   hintText: 'Leave blank for unlimited',
                   suffixText: 'GiB',
                   errorText: _capError,
@@ -185,6 +228,13 @@ class _SettingsDialogState extends State<SettingsDialog> {
                     setState(() => _warnPercent = value.round()),
               ),
               const Divider(height: 20),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Desktop alerts for data cap'),
+                value: _capAlertsEnabled,
+                onChanged: (value) =>
+                    setState(() => _capAlertsEnabled = value),
+              ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Start minimized to tray'),
